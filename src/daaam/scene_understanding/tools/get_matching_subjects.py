@@ -240,7 +240,10 @@ class GetMatchingSubjects(Tool):
 				device="cuda" if torch.cuda.is_available() else "cpu"
 			)
 		if self.clip_handler is None and self.config.clip_model_name:
-			self.clip_handler = CLIPHandler(model_name=self.config.clip_model_name)
+			self.clip_handler = CLIPHandler(
+				model_name=self.config.clip_model_name,
+				backend=self.config.clip_backend or "openclip",
+			)
 
 		clip_embedding = None
 		if self.clip_handler:

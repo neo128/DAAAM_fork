@@ -22,6 +22,12 @@ Set the dataset root for convenience:
 export CODA_ROOT_DIR=/path/to/CODa
 ```
 
+On this workstation, the verified CODa root is:
+
+```bash
+export CODA_ROOT_DIR=/home/user/Code/coda-devkit/data
+```
+
 Expected directory structure after download:
 
 ```
@@ -73,6 +79,8 @@ This writes depth maps to `CODa/3d_raw_estimated/` (or the configured output dir
 The dataloader node reads raw CODa files and publishes them as ROS topics, optionally recording to a bag (preferred option):
 
 ```bash
+source ~/ros2_ws/.venv/bin/activate
+source /opt/ros/jazzy/setup.bash
 source ~/ros2_ws/install/setup.bash
 
 ros2 launch daaam_ros dataloader_coda_with_depth.launch.yaml \
@@ -124,10 +132,15 @@ Launch DAAAM + Hydra together, then play the bag in a second terminal:
 
 ```bash
 # Terminal 1: launch pipeline
+source ~/ros2_ws/.venv/bin/activate
+source /opt/ros/jazzy/setup.bash
 source ~/ros2_ws/install/setup.bash
 ros2 launch daaam_ros coda_daaam_hydra.launch.yaml scene:=coda_sequence_0
 
 # Terminal 2: play bag
+source ~/ros2_ws/.venv/bin/activate
+source /opt/ros/jazzy/setup.bash
+source ~/ros2_ws/install/setup.bash
 ros2 bag play /path/to/CODa/coda_0_with_depth.bag --clock -p --qos-profile-overrides-path ~/.tf_overrides.yaml
 ```
 
@@ -159,7 +172,7 @@ The standalone pipeline script reads image sequences or rosbags directly:
 
 ```bash
 python scripts/run_pipeline.py /path/to/dataset \
-  --hydra-config coda_dataset_khronos \
+  --hydra-config-path coda_dataset_khronos.yaml \
   --dataset-type ImageSequenceDataset \
   --target-fps 10 \
   --output-dir output/my_run
@@ -217,11 +230,20 @@ This will read from the `dsg_updated.json` file and save `clustered_dsg.json` .
 
 Generate LLM-based natural language summaries for room/region nodes:
 
+For OpenAI-compatible providers such as Qwen/DashScope, configure:
+
+```bash
+export DAAAM_API_KEY=<your-api-key>
+export DAAAM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
+export DAAAM_MODEL_NAME=qwen3.7-plus
+```
+
 ```bash
 python scripts/summarize_regions.py \
   --data-dir output/my_run \
-  --openai-api-key $OPENAI_API_KEY \
-  --model-name gpt-5-nano \
+  --openai-api-key ${OPENAI_API_KEY:-$DAAAM_API_KEY} \
+  --base-url ${OPENAI_BASE_URL:-$DAAAM_BASE_URL} \
+  --model-name ${DAAAM_MODEL_NAME:-gpt-5-nano} \
   --n-samples 20
 ```
 
@@ -274,7 +296,9 @@ cd scripts
 python demo_query.py \
   --dsg-path /path/to/output/dsg_updated.json \
   --seq-id 0 \
-  --model-name gpt-5-mini
+  --openai-api-key ${OPENAI_API_KEY:-$DAAAM_API_KEY} \
+  --base-url ${OPENAI_BASE_URL:-$DAAAM_BASE_URL} \
+  --model-name ${DAAAM_MODEL_NAME:-gpt-5-mini}
 ```
 
 This starts a REPL where you can ask free-form questions about the scene (e.g. "What objects are near the door?"). The agent uses tool-calling over the scene graph to answer.

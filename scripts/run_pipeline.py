@@ -10,6 +10,7 @@ Usage:
 """
 
 import argparse
+import os
 import sys
 from pathlib import Path
 from typing import Optional
@@ -21,7 +22,6 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from daaam.config import PipelineConfig
 from daaam.datasets import ImageSequenceDataset, HM3DSemDataset, CodaDataset
-from daaam.hydra.runner import HydraPipelineRunner
 from daaam import ROOT_DIR
 
 
@@ -511,6 +511,8 @@ def main():
 		return
 		
 	# Create Hydra pipeline runner (always used)
+	from daaam.hydra.runner import HydraPipelineRunner
+
 	output_dir = Path(config.output_dir) if config.output_dir else None
 	
 	print("Creating Hydra pipeline runner...")
@@ -605,4 +607,16 @@ def main():
 
 
 if __name__ == "__main__":
-	main()
+	try:
+		main()
+		exit_code = 0
+	except SystemExit as exc:
+		exit_code = int(exc.code or 0)
+	except BaseException:
+		import traceback
+		traceback.print_exc()
+		exit_code = 1
+	finally:
+		sys.stdout.flush()
+		sys.stderr.flush()
+	os._exit(exit_code)

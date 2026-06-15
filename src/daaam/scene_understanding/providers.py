@@ -22,12 +22,12 @@ def detect_provider(model_name: str) -> Provider:
 	return Provider.OPENAI
 
 
-def create_client(provider: Provider):
+def create_client(provider: Provider, api_key: Optional[str] = None, base_url: Optional[str] = None):
 	if provider == Provider.ANTHROPIC:
 		import anthropic
-		return anthropic.Anthropic()
+		return anthropic.Anthropic(api_key=api_key, base_url=base_url)
 	from openai import OpenAI
-	return OpenAI()
+	return OpenAI(api_key=api_key, base_url=base_url)
 
 
 # Tool signature conversion: canonical OpenAI → Anthropic

@@ -19,7 +19,7 @@ scikit-learn
 cvxpy
 scipy
 transformers
-httpx
+httpx[socks]
 pyyaml
 openai
 anthropic>=0.77.0

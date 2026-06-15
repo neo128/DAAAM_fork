@@ -20,7 +20,7 @@ class ToolConfig:
 	# Semantic search parameters
 	sentence_embedding_model_name: str = "sentence-transformers/sentence-t5-large"  # SentenceTransformer model for text embeddings
 	clip_model_name: Optional[str] = "ViT-L-14"  # Optional CLIP model 
-	clip_backend: Optional[str] = "openai"  # Backend for CLIP model (e.g., open_clip, clip)
+	clip_backend: Optional[str] = "openclip"  # Backend for CLIP model ("openclip" or "pe")
 	clip_weight: float = 0.5  # Weight for CLIP embeddings in combined scoring
 	sentence_weight: float = 0.5  # Weight for sentence embeddings in combined scoring
 	top_k_retrieval: int = 20
@@ -55,6 +55,8 @@ class ToolConfig:
 class SceneUnderstandingConfig:
 	"""Configuration for scene understanding."""
 	model_name: str = "gpt-5-nano"
+	api_key: Optional[str] = None
+	base_url: Optional[str] = None
 	temperature: float = 0.7
 	max_iterations: int = 15  # Maximum tool calling iterations
 	enable_strict_mode: bool = True  # Enable strict mode for tool calls

@@ -3,6 +3,7 @@
 """Static DSG Visualizer - Visualize a Dynamic Scene Graph from JSON using Rerun."""
 
 import argparse
+import math
 import numpy as np
 import rerun as rr
 from pathlib import Path
@@ -52,16 +53,237 @@ LAYER_COLORS = {
 	10: [0, 255, 255],  # Cyan for GT objects
 }
 
+
+def get_node_first_observed_seconds(node) -> float | None:
+	"""Return a node's first observation time in seconds when available."""
+	attrs = getattr(node, "attributes", None)
+	if attrs is None:
+		return None
+
+	first_observed_ns = getattr(attrs, "first_observed_ns", None)
+	if first_observed_ns is not None:
+		if isinstance(first_observed_ns, (list, tuple, np.ndarray)):
+			if len(first_observed_ns) > 0:
+				return float(first_observed_ns[0]) / 1e9
+		else:
+			return float(first_observed_ns) / 1e9
+
+	metadata_obj = getattr(attrs, "metadata", None)
+	if metadata_obj is not None:
+		try:
+			metadata = metadata_obj.get()
+		except Exception:
+			metadata = {}
+		temporal_history = metadata.get("temporal_history", {})
+		first_observed = temporal_history.get("first_observed")
+		if first_observed is not None:
+			return float(first_observed)
+
+	return None
+
+
+def build_cumulative_node_bins(nodes, num_bins: int):
+	"""Split nodes into cumulative bins ordered by first observation time."""
+	nodes = list(nodes)
+	if not nodes or num_bins <= 0:
+		return []
+
+	sorted_nodes = sorted(
+		nodes,
+		key=lambda node: (
+			get_node_first_observed_seconds(node) is None,
+			get_node_first_observed_seconds(node) or 0.0,
+			str(getattr(node, "id", "")),
+		),
+	)
+	num_bins = min(num_bins, len(sorted_nodes))
+	bins = []
+	last_count = 0
+	for i in range(1, num_bins + 1):
+		count = math.ceil(i * len(sorted_nodes) / num_bins)
+		if count == last_count:
+			continue
+		bins.append(sorted_nodes[:count])
+		last_count = count
+	return bins
+
+
+def build_sensor_time_node_bins(nodes, num_bins: int):
+	"""Build cumulative node bins at evenly spaced sensor-time thresholds.
+
+	Returns:
+		List of (relative_seconds, cumulative_nodes) tuples. Nodes without a
+		first observation time are excluded because they cannot be placed on the
+		sensor timeline.
+	"""
+	timed_nodes = [
+		(get_node_first_observed_seconds(node), node)
+		for node in nodes
+	]
+	timed_nodes = [(time_s, node) for time_s, node in timed_nodes if time_s is not None]
+	if not timed_nodes or num_bins <= 0:
+		return []
+
+	timed_nodes.sort(key=lambda item: (item[0], str(getattr(item[1], "id", ""))))
+	start_time = timed_nodes[0][0]
+	end_time = timed_nodes[-1][0]
+	if start_time == end_time:
+		return [(0.0, [node for _, node in timed_nodes])]
+
+	num_bins = max(1, int(num_bins))
+	bins = []
+	last_count = 0
+	for i in range(num_bins):
+		threshold = start_time + (end_time - start_time) * i / (num_bins - 1)
+		cumulative = [node for time_s, node in timed_nodes if time_s <= threshold]
+		if len(cumulative) == last_count:
+			continue
+		bins.append((threshold - start_time, cumulative))
+		last_count = len(cumulative)
+
+	if last_count < len(timed_nodes):
+		bins.append((end_time - start_time, [node for _, node in timed_nodes]))
+
+	return bins
+
+
+def _normalize_vertex_attributes(values, vertex_count: int, expected_width: int | None = None):
+	"""Normalize Spark-style 3xN/6xN arrays to Rerun-style NxK arrays."""
+	if values is None:
+		return None
+
+	values = np.asarray(values)
+	if values.ndim != 2:
+		return values
+
+	if values.shape[0] == vertex_count:
+		if expected_width is not None and values.shape[1] > expected_width:
+			return values[:, :expected_width]
+		return values
+
+	if values.shape[1] == vertex_count:
+		values = values.T
+		if expected_width is not None and values.shape[1] > expected_width:
+			return values[:, :expected_width]
+		return values
+
+	return values
+
+
+def _normalize_triangle_indices(triangle_indices):
+	"""Normalize Spark-style 3xM face arrays to Rerun-style Mx3 arrays."""
+	triangle_indices = np.asarray(triangle_indices, dtype=np.uint32)
+	if triangle_indices.ndim == 2 and triangle_indices.shape[1] != 3 and triangle_indices.shape[0] == 3:
+		triangle_indices = triangle_indices.T
+	return triangle_indices
+
+
+def build_mesh_face_chunks(
+	vertex_positions,
+	vertex_colors,
+	triangle_indices,
+	vertex_times,
+	num_bins: int,
+	time_origin: float | None = None,
+):
+	"""Build incremental mesh chunks grouped by face first-visibility time.
+
+	Each face becomes visible when all three of its vertices have been observed,
+	so its timestamp is the maximum first-observed time among its vertices.
+	"""
+	vertex_times = np.asarray(vertex_times, dtype=float)
+	vertex_positions = _normalize_vertex_attributes(vertex_positions, len(vertex_times), expected_width=3)
+	vertex_colors = _normalize_vertex_attributes(vertex_colors, len(vertex_times), expected_width=3)
+	triangle_indices = _normalize_triangle_indices(triangle_indices)
+
+	if len(triangle_indices) == 0 or len(vertex_times) == 0 or num_bins <= 0:
+		return []
+	if triangle_indices.ndim != 2 or triangle_indices.shape[1] != 3:
+		return []
+	if vertex_positions.ndim != 2 or vertex_positions.shape[0] != len(vertex_times):
+		return []
+
+	valid_faces_mask = np.all(triangle_indices < len(vertex_times), axis=1)
+	valid_faces_mask &= np.all(np.isfinite(vertex_times[triangle_indices]), axis=1)
+	valid_faces_mask &= np.any(triangle_indices != 0, axis=1)
+	valid_faces_mask &= ~(
+		(triangle_indices[:, 0] == triangle_indices[:, 1])
+		& (triangle_indices[:, 1] == triangle_indices[:, 2])
+	)
+	if not np.any(valid_faces_mask):
+		return []
+
+	valid_faces = triangle_indices[valid_faces_mask]
+	face_times = np.max(vertex_times[valid_faces], axis=1)
+	start_time = float(np.min(face_times))
+	end_time = float(np.max(face_times))
+	if time_origin is None:
+		time_origin = 0.0
+
+	if start_time == end_time:
+		thresholds = np.array([end_time])
+	else:
+		thresholds = np.linspace(start_time, end_time, max(1, int(num_bins)))
+
+	chunks = []
+	previous_threshold = -np.inf
+	for threshold in thresholds:
+		face_mask = (face_times > previous_threshold) & (face_times <= threshold)
+		previous_threshold = threshold
+		if not np.any(face_mask):
+			continue
+
+		chunk_faces = valid_faces[face_mask]
+		flat_vertices = chunk_faces.reshape(-1)
+		_, first_indices = np.unique(flat_vertices, return_index=True)
+		used_vertices = flat_vertices[np.sort(first_indices)]
+		vertex_remap = {int(old_idx): new_idx for new_idx, old_idx in enumerate(used_vertices)}
+		remapped_faces = np.array(
+			[[vertex_remap[int(idx)] for idx in face] for face in chunk_faces],
+			dtype=np.uint32,
+		)
+		chunk_positions = vertex_positions[used_vertices]
+		chunk_colors = vertex_colors[used_vertices] if vertex_colors is not None else None
+		chunks.append((float(threshold - time_origin), chunk_positions, chunk_colors, remapped_faces))
+
+	return chunks
+
+
 class StaticDSGVisualizer:
 	"""Visualizes a static DSG using Rerun."""
 	
-	def __init__(self, dsg_path, gt_dsg_path=None, color_map_path=None, log_object_meshes=False, spawn=True, layer_z_offsets=None, interlayer_edge_subsample=1, object_subsample_grid_size=None, log_regions_separately=False):
+	def __init__(
+		self,
+		dsg_path,
+		gt_dsg_path=None,
+		color_map_path=None,
+		log_object_meshes=False,
+		spawn=True,
+		layer_z_offsets=None,
+		interlayer_edge_subsample=1,
+		object_subsample_grid_size=None,
+		log_regions_separately=False,
+		save_rrd_path=None,
+		show_node_labels=True,
+		log_summary_panel=False,
+		dynamic_composition=False,
+		dynamic_bins=24,
+		sensor_timeline=False,
+		sensor_bins=60,
+	):
 		"""Initialize the visualizer."""
 		self.dsg_path = Path(dsg_path)
 		self.log_object_meshes = log_object_meshes
 		self.color_map = load_color_map(color_map_path)
 		self.object_subsample_grid_size = object_subsample_grid_size  # None = disabled, float = grid size in meters
 		self.log_regions_separately = log_regions_separately  # Log each region to separate entity path
+		self.save_rrd_path = Path(save_rrd_path) if save_rrd_path else None
+		self.show_node_labels = show_node_labels
+		self.log_summary_panel = log_summary_panel
+		self.dynamic_composition = dynamic_composition
+		self.dynamic_bins = max(1, int(dynamic_bins))
+		self.sensor_timeline = sensor_timeline
+		self.sensor_bins = max(1, int(sensor_bins))
 
 		# Set default z-offsets for layers
 		default_offsets = {
@@ -80,6 +302,10 @@ class StaticDSGVisualizer:
 
 		# Initialize Rerun
 		rr.init("static_dsg_visualizer", spawn=spawn)
+		if self.save_rrd_path:
+			self.save_rrd_path.parent.mkdir(parents=True, exist_ok=True)
+			rr.save(self.save_rrd_path)
+			print(f"Saving Rerun recording to: {self.save_rrd_path}")
 		rr.log("world", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
 
 		# Load the DSG
@@ -256,52 +482,31 @@ class StaticDSGVisualizer:
 				'interlayer_edges': list of edges from traversability to room
 			}
 		"""
-		import sys
-
-		# Import LayerKey
 		try:
 			from spark_dsg import LayerKey
-			print(f"[REGION_DEBUG] LayerKey imported: {LayerKey}", flush=True)
 		except ImportError as e:
-			print(f"[REGION_DEBUG] LayerKey import FAILED: {e}", flush=True)
-			LayerKey = None
+			print(f"Could not import LayerKey for region visualization: {e}")
 			return {}
 
 		region_data = {}
 
 		# Get all room nodes
-		print(f"[REGION_DEBUG] Checking for ROOMS layer...", flush=True)
 		if not self.dsg.has_layer(DsgLayers.ROOMS):
-			print(f"[REGION_DEBUG] No ROOMS layer found!", flush=True)
 			return region_data
 
 		room_layer = self.dsg.get_layer(DsgLayers.ROOMS)
 		room_nodes = {node.id: node for node in room_layer.nodes}
-		print(f"[REGION_DEBUG] Found {len(room_nodes)} room nodes: {list(room_nodes.keys())[:5]}", flush=True)
 
 		# Get all traversability nodes (layer 3, partition 2)
 		traversability_nodes = {}
-		total_nodes = 0
-		layer_3_nodes = 0
-		layer_3_part_2_nodes = 0
 
 		for node in self.dsg.nodes:
-			total_nodes += 1
-			if LayerKey and isinstance(node.layer, LayerKey):
+			if isinstance(node.layer, LayerKey):
 				if node.layer.layer == 3:
-					layer_3_nodes += 1
 					if node.layer.partition == 2:
-						layer_3_part_2_nodes += 1
 						traversability_nodes[node.id] = node
-						if layer_3_part_2_nodes <= 3:
-							print(f"[REGION_DEBUG] Found trav node {node.id}: layer={node.layer.layer}, partition={node.layer.partition}", flush=True)
-
-		print(f"[REGION_DEBUG] Total nodes: {total_nodes}", flush=True)
-		print(f"[REGION_DEBUG] Layer 3 nodes: {layer_3_nodes}", flush=True)
-		print(f"[REGION_DEBUG] Layer 3, partition 2 nodes: {layer_3_part_2_nodes}", flush=True)
 
 		if not traversability_nodes:
-			print(f"[REGION_DEBUG] No traversability nodes found! Cannot create regions.", flush=True)
 			return {}
 
 		# Initialize region data for each room
@@ -315,12 +520,7 @@ class StaticDSGVisualizer:
 			}
 
 		# Categorize edges and nodes by room
-		total_edges = 0
-		trav_to_room_edges = 0
-		room_to_trav_edges = 0
-
 		for edge in self.dsg.edges:
-			total_edges += 1
 			source_node = self.dsg.find_node(edge.source)
 			target_node = self.dsg.find_node(edge.target)
 
@@ -336,17 +536,11 @@ class StaticDSGVisualizer:
 
 			# Interlayer edge: traversability <-> room
 			if source_is_trav and target_is_room:
-				trav_to_room_edges += 1
 				region_data[target_node.id]['interlayer_edges'].append(edge)
 				region_data[target_node.id]['traversability_node_ids'].add(source_node.id)
 			elif target_is_trav and source_is_room:
-				room_to_trav_edges += 1
 				region_data[source_node.id]['interlayer_edges'].append(edge)
 				region_data[source_node.id]['traversability_node_ids'].add(target_node.id)
-
-		print(f"[REGION_DEBUG] Total edges: {total_edges}", flush=True)
-		print(f"[REGION_DEBUG] Trav->Room edges: {trav_to_room_edges}", flush=True)
-		print(f"[REGION_DEBUG] Room->Trav edges: {room_to_trav_edges}", flush=True)
 
 		# Collect intralayer edges
 		all_intralayer_edges = []
@@ -363,8 +557,6 @@ class StaticDSGVisualizer:
 
 			if source_is_trav and target_is_trav and source_node.layer == target_node.layer:
 				all_intralayer_edges.append(edge)
-
-		print(f"[REGION_DEBUG] Total intralayer trav edges: {len(all_intralayer_edges)}", flush=True)
 
 		# Assign intralayer edges to rooms
 		for edge in all_intralayer_edges:
@@ -386,14 +578,6 @@ class StaticDSGVisualizer:
 				for node_id in data['traversability_node_ids']
 			]
 
-		# Print summary
-		print(f"[REGION_DEBUG] Region summary:", flush=True)
-		for room_id, data in region_data.items():
-			if data['traversability_nodes']:
-				print(f"[REGION_DEBUG]   Room {room_id}: {len(data['traversability_nodes'])} nodes, "
-					  f"{len(data['intralayer_edges'])} intralayer edges, "
-					  f"{len(data['interlayer_edges'])} interlayer edges", flush=True)
-
 		return region_data
 
 	def _log_regions(self, region_data):
@@ -402,17 +586,7 @@ class StaticDSGVisualizer:
 		Args:
 			region_data: dict from _collect_region_data()
 		"""
-		import sys
-
-		try:
-			from spark_dsg import LayerKey
-		except ImportError:
-			LayerKey = None
-
-		print(f"\n[REGION_DEBUG] _log_regions called with {len(region_data)} regions", flush=True)
-
 		if not region_data:
-			print(f"[REGION_DEBUG] region_data is empty! Nothing to log.", flush=True)
 			return
 
 		print(f"\nLogging {len(region_data)} regions separately...")
@@ -434,7 +608,6 @@ class StaticDSGVisualizer:
 			]
 
 			if not trav_nodes:
-				print(f"[REGION_DEBUG] Skipping room {room_id} - no trav nodes", flush=True)
 				continue
 
 			# Get room name for logging
@@ -443,7 +616,6 @@ class StaticDSGVisualizer:
 				room_name = f"room_{room_id}_{room_node.attributes.name}"
 
 			base_path = f"world/dsg/regions/{room_name}"
-			print(f"[REGION_DEBUG] Logging room {room_id} to {base_path}", flush=True)
 			regions_logged += 1
 
 			# Log traversability nodes
@@ -473,7 +645,7 @@ class StaticDSGVisualizer:
 							np.array(positions),
 							colors=np.array(colors),
 							labels=labels,
-							show_labels=True,
+							show_labels=self.show_node_labels,
 							radii=0.05
 						)
 					)
@@ -555,14 +727,25 @@ class StaticDSGVisualizer:
 						connection_str = f"all {len(interlayer_edges)} room connections"
 			print(f"  {room_name}: {len(trav_nodes)} nodes, {len(intralayer_edges)} intralayer edges, {connection_str}")
 
-		print(f"[REGION_DEBUG] Successfully logged {regions_logged} regions", flush=True)
+		print(f"Logged {regions_logged} regions")
 
 	def visualize(self):
 		"""Visualize the entire DSG."""
+		if self.sensor_timeline:
+			self._visualize_sensor_timeline()
+			return
+
+		if self.dynamic_composition:
+			self._visualize_dynamic_composition()
+			return
+
 		print("\nVisualizing DSG...")
 
 		# Set a static timestamp
 		rr.set_time("frame", sequence=0)
+
+		if self.log_summary_panel:
+			self._log_summary_panel()
 
 		# Visualize the main mesh if present
 		if self.dsg.has_mesh():
@@ -581,6 +764,360 @@ class StaticDSGVisualizer:
 			self._log_regions(region_data)
 
 		print("Visualization complete!")
+
+	def _visualize_sensor_timeline(self):
+		"""Visualize the graph growing over the real relative sensor timeline."""
+		print("\nVisualizing DSG on sensor timeline...")
+
+		timed_nodes = self._collect_sensor_timeline_nodes()
+		node_bins = build_sensor_time_node_bins(timed_nodes, self.sensor_bins)
+		if not node_bins:
+			print("No timestamped nodes found; falling back to static visualization")
+			self.dynamic_composition = False
+			self.sensor_timeline = False
+			self.visualize()
+			return
+		sensor_start_time = min(get_node_first_observed_seconds(node) for node in timed_nodes)
+
+		rr.set_time_seconds("sensor_time", 0.0)
+		if self.log_summary_panel:
+			self._log_summary_panel()
+		self._log_sensor_stage(
+			0.0,
+			"Sensor Timeline Start",
+			(
+				f"Using {len(timed_nodes)} timestamped nodes over "
+				f"{node_bins[-1][0]:.1f} seconds of relative sensor time."
+			),
+		)
+
+		mesh_final_time = 0.0
+		if self.dsg.has_mesh():
+			mesh_final_time = self._log_progressive_main_mesh(sensor_start_time)
+			rr.set_time_seconds("sensor_time", 0.0)
+
+		room_nodes = self._get_layer_nodes(DsgLayers.ROOMS)
+		if room_nodes:
+			self._log_dsg_nodes(room_nodes)
+			room_edges = self._get_edges_between_nodes(room_nodes)
+			if room_edges:
+				self._log_dsg_edges(room_edges, exclude_region_edges=False)
+
+		for rel_time, nodes in node_bins:
+			rr.set_time_seconds("sensor_time", rel_time)
+			self._log_sensor_stage(
+				rel_time,
+				"Sensor Map Growth",
+				f"Showing {len(nodes)} cumulative timestamped map nodes at t={rel_time:.1f}s.",
+			)
+			self._log_dsg_nodes(nodes)
+			visible_edges = self._get_edges_between_nodes(nodes)
+			if visible_edges:
+				self._log_dsg_edges(visible_edges, exclude_region_edges=False)
+
+		final_time = max(node_bins[-1][0], mesh_final_time)
+		rr.set_time_seconds("sensor_time", final_time + 1.0)
+		self._log_sensor_stage(
+			final_time + 1.0,
+			"Final DSG",
+			"Showing the full final graph after the sensor-timeline growth.",
+		)
+		self._log_full_dsg()
+		if self.log_regions_separately:
+			region_data = self._collect_region_data()
+			self._log_regions(region_data)
+		if self.gt_dsgs:
+			self._log_gt_objects()
+
+		print(f"Sensor timeline visualization complete with {len(node_bins)} sensor bins!")
+
+	def _log_sensor_stage(self, rel_time: float, title: str, details: str):
+		"""Log a markdown status panel on the sensor_time timeline."""
+		rr.log(
+			"world/dsg/sensor_stage",
+			rr.TextDocument(
+				f"# {title}\n\n{details}\n\n`sensor_time = {rel_time:.3f}s`",
+				media_type="text/markdown",
+			),
+		)
+
+	def _collect_sensor_timeline_nodes(self):
+		"""Collect nodes that can be placed on the sensor timeline."""
+		return [
+			node
+			for node in self.dsg.nodes
+			if get_node_first_observed_seconds(node) is not None
+		]
+
+	def _get_mesh_vertex_time_seconds(self, mesh, vertex_index: int) -> float:
+		"""Read a mesh vertex timestamp in seconds, returning NaN when absent."""
+		for method_name in ("first_seen_timestamp", "timestamp"):
+			method = getattr(mesh, method_name, None)
+			if not callable(method):
+				continue
+
+			try:
+				timestamp = method(vertex_index)
+			except Exception:
+				continue
+
+			if isinstance(timestamp, (list, tuple, np.ndarray)):
+				timestamp = np.asarray(timestamp).reshape(-1)
+				if len(timestamp) == 0:
+					continue
+				timestamp = timestamp[0]
+
+			try:
+				time_s = float(timestamp) / 1e9
+			except (TypeError, ValueError):
+				continue
+
+			if np.isfinite(time_s):
+				return time_s
+
+		return np.nan
+
+	def _log_progressive_main_mesh(self, time_origin: float) -> float:
+		"""Log the main mesh as time-stamped chunks that accumulate over sensor_time."""
+		try:
+			mesh = self.dsg.mesh
+			vertices = mesh.get_vertices()
+			faces = mesh.get_faces()
+
+			if vertices.size == 0 or faces.size == 0:
+				print("Main mesh is empty, skipping progressive mesh")
+				return 0.0
+
+			vertex_positions = vertices[:3, :].T.astype(np.float32)
+			vertex_colors = None
+			if vertices.shape[0] >= 6:
+				vertex_colors = (vertices[3:6, :].T * 255).astype(np.uint8)
+
+			num_vertices = vertex_positions.shape[0]
+			print(f"Collecting mesh vertex timestamps for {num_vertices} vertices...")
+			vertex_times = np.array(
+				[self._get_mesh_vertex_time_seconds(mesh, idx) for idx in range(num_vertices)],
+				dtype=float,
+			)
+			num_timestamped = int(np.count_nonzero(np.isfinite(vertex_times)))
+			if num_timestamped == 0:
+				print("No timestamped mesh vertices found; skipping progressive mesh")
+				return 0.0
+
+			chunks = build_mesh_face_chunks(
+				vertex_positions,
+				vertex_colors,
+				faces,
+				vertex_times,
+				self.sensor_bins,
+				time_origin=time_origin,
+			)
+			if not chunks:
+				print("No timestamped mesh faces found; skipping progressive mesh")
+				return 0.0
+
+			print(
+				"Logging progressive main mesh: "
+				f"{len(chunks)} chunks from {num_timestamped}/{num_vertices} timestamped vertices"
+			)
+			last_time = 0.0
+			total_faces = 0
+			for chunk_idx, (rel_time, chunk_positions, chunk_colors, chunk_faces) in enumerate(chunks):
+				rel_time = max(0.0, float(rel_time))
+				rr.set_time_seconds("sensor_time", rel_time)
+				rr.log(
+					f"world/dsg/mesh_chunks/chunk_{chunk_idx:03d}",
+					rr.Mesh3D(
+						vertex_positions=chunk_positions,
+						vertex_colors=chunk_colors,
+						triangle_indices=chunk_faces,
+					),
+				)
+				last_time = max(last_time, rel_time)
+				total_faces += len(chunk_faces)
+
+			print(f"Logged progressive main mesh: {total_faces} faces over {last_time:.1f}s")
+			return last_time
+
+		except Exception as e:
+			print(f"Failed to log progressive main mesh: {e}")
+			traceback.print_exc()
+			return 0.0
+
+	def _visualize_dynamic_composition(self):
+		"""Visualize the DSG as a staged, cumulative composition."""
+		print("\nVisualizing DSG with dynamic composition...")
+
+		step = 0
+		if self.log_summary_panel:
+			self._log_summary_panel()
+
+		self._set_composition_step(
+			step,
+			"Start",
+			"Scene graph recording initialized. Use the composition_step timeline to play the build-up.",
+		)
+		step += 1
+
+		if self.dsg.has_mesh():
+			self._set_composition_step(
+				step,
+				"Mesh",
+				"Logging reconstructed mesh first to establish the spatial envelope.",
+			)
+			self._log_main_mesh()
+			step += 1
+
+		room_nodes = self._get_layer_nodes(DsgLayers.ROOMS)
+		if room_nodes:
+			self._set_composition_step(
+				step,
+				"Rooms",
+				f"Logging {len(room_nodes)} room nodes and room graph edges.",
+			)
+			self._log_dsg_nodes(room_nodes)
+			room_edges = self._get_edges_between_nodes(room_nodes)
+			if room_edges:
+				self._log_dsg_edges(room_edges, exclude_region_edges=False)
+			step += 1
+
+		region_data = self._collect_region_data() if self.log_regions_separately else {}
+		for room_id, data in sorted(region_data.items(), key=lambda item: str(item[0])):
+			self._set_composition_step(
+				step,
+				f"Region {room_id}",
+				(
+					f"Adding region traversability: {len(data['traversability_nodes'])} nodes, "
+					f"{len(data['intralayer_edges'])} traversability edges."
+				),
+			)
+			self._log_regions({room_id: data})
+			step += 1
+
+		dynamic_nodes = self._collect_dynamic_object_nodes()
+		node_bins = build_cumulative_node_bins(dynamic_nodes, self.dynamic_bins)
+		for bin_idx, nodes in enumerate(node_bins, start=1):
+			self._set_composition_step(
+				step,
+				f"Objects {bin_idx}/{len(node_bins)}",
+				f"Showing {len(nodes)} cumulative object/background nodes ordered by first observation time.",
+			)
+			self._log_dsg_nodes(nodes)
+			step += 1
+
+		self._set_composition_step(
+			step,
+			"Final DSG",
+			"Logging the full final graph with presentation defaults.",
+		)
+		self._log_full_dsg()
+		if self.log_regions_separately and region_data:
+			self._log_regions(region_data)
+
+		if self.gt_dsgs:
+			self._log_gt_objects()
+
+		print(f"Dynamic composition complete with {step + 1} composition steps!")
+
+	def _set_composition_step(self, step: int, title: str, details: str):
+		"""Set the Rerun composition timeline and log the current stage text."""
+		rr.set_time("composition_step", sequence=step)
+		rr.log(
+			"world/dsg/composition_stage",
+			rr.TextDocument(
+				f"# {title}\n\n{details}\n\n`composition_step = {step}`",
+				media_type="text/markdown",
+			),
+		)
+
+	def _get_layer_nodes(self, layer_key):
+		"""Return nodes from a layer if it exists."""
+		if not self.dsg.has_layer(layer_key):
+			return []
+		return list(self.dsg.get_layer(layer_key).nodes)
+
+	def _get_edges_between_nodes(self, nodes):
+		"""Return edges whose endpoints are both in the provided node set."""
+		node_ids = {node.id for node in nodes}
+		edges = []
+		for edge in self.dsg.edges:
+			source_node = self.dsg.find_node(edge.source)
+			target_node = self.dsg.find_node(edge.target)
+			if not source_node or not target_node:
+				continue
+			if source_node.id in node_ids and target_node.id in node_ids:
+				edges.append(edge)
+		return edges
+
+	def _collect_dynamic_object_nodes(self):
+		"""Collect object-like nodes for staged first-observation playback."""
+		nodes = []
+		if self.dsg.has_layer(DsgLayers.OBJECTS):
+			nodes.extend(list(self.dsg.get_layer(DsgLayers.OBJECTS).nodes))
+		try:
+			if self.dsg.has_layer("BACKGROUND_OBJECTS"):
+				nodes.extend(list(self.dsg.get_layer("BACKGROUND_OBJECTS").nodes))
+		except Exception:
+			pass
+		return nodes
+
+	def _log_summary_panel(self):
+		"""Log a compact markdown summary for final deliverable recordings."""
+		total_nodes = sum(1 for _ in self.dsg.nodes)
+		total_edges = sum(1 for _ in self.dsg.edges)
+		lines = [
+			"# DAAAM Scene Graph",
+			"",
+			f"- Source: `{self.dsg_path}`",
+			f"- Nodes: {total_nodes}",
+			f"- Edges: {total_edges}",
+			f"- Mesh: {'yes' if self.dsg.has_mesh() else 'no'}",
+			"",
+			"## Layers",
+		]
+
+		for layer_key, layer_name in LAYER_NAMES.items():
+			try:
+				if self.dsg.has_layer(layer_key):
+					layer = self.dsg.get_layer(layer_key)
+					lines.append(f"- {layer_name}: {layer.num_nodes()} nodes")
+			except Exception:
+				continue
+
+		if self.dsg.has_layer(DsgLayers.ROOMS):
+			room_lines = []
+			for room_node in self.dsg.get_layer(DsgLayers.ROOMS).nodes:
+				try:
+					metadata = room_node.attributes.metadata.get()
+				except Exception:
+					metadata = {}
+
+				label = (
+					metadata.get("region_label")
+					or metadata.get("label")
+					or getattr(room_node.attributes, "name", "")
+					or str(room_node.id)
+				)
+				description = (
+					metadata.get("region_description")
+					or metadata.get("description")
+					or ""
+				)
+				if description:
+					description = " ".join(str(description).split())
+					description = textwrap.shorten(description, width=180, placeholder="...")
+					room_lines.append(f"- **{label}**: {description}")
+				else:
+					room_lines.append(f"- **{label}**")
+
+			if room_lines:
+				lines.extend(["", "## Regions", *room_lines])
+
+		rr.log(
+			"world/dsg/summary",
+			rr.TextDocument("\n".join(lines), media_type="text/markdown"),
+			static=True,
+		)
 	
 	def _log_main_mesh(self):
 		"""Log the main mesh to Rerun."""
@@ -789,7 +1326,7 @@ class StaticDSGVisualizer:
 						np.array(positions),
 						colors=np.array(colors) if colors else None,
 						labels=labels if labels else None,
-						show_labels=True,  # Ensure labels are shown
+						show_labels=self.show_node_labels,
 						radii=0.05,  # Set a visible radius for points
 					)
 				)
@@ -1171,7 +1708,7 @@ class StaticDSGVisualizer:
 						np.array(positions),
 						colors=np.array(colors, dtype=np.uint8),
 						labels=labels,
-						show_labels=True,
+						show_labels=self.show_node_labels,
 						radii=0.08  # Slightly larger than regular nodes
 					)
 				)
@@ -1224,4 +1761,3 @@ def load_color_map(color_map_path):
 		print(f"Failed to load color map: {e}")
 	
 	return color_map
-

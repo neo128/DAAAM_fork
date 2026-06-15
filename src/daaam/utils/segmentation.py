@@ -190,10 +190,7 @@ class UniversalSegmenter:
             if match and not self.imgsz:
                 width = int(match.group(1))
                 height = int(match.group(2))
-                # For "1024x1248" engine: width=1024, height=1248
-                # But this is actually 1248 width × 1024 height!
-                # The filename convention appears to be swapped
-                self.imgsz = (width, height)  # Keep as-is since filename seems to already be (h,w)
+                self.imgsz = (height, width)
                 self.logger.info(f"Auto-detected TensorRT imgsz from filename: {self.imgsz} (h,w)")
                 # Update model config with detected imgsz
                 self.model_config['fastsam_imgsz'] = self.imgsz

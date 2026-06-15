@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Dict, Any, Tuple, List
 import json
+import re
 import base64
 from io import BytesIO
 from pydantic import BaseModel
@@ -37,7 +38,11 @@ class SceneUnderstandingAgent(SceneUnderstandingInterface):
 
 		# Initialize provider-aware client and tool store with configuration
 		self.provider = detect_provider(config.model_name)
-		self.client = create_client(self.provider)
+		self.client = create_client(
+			self.provider,
+			api_key=config.api_key,
+			base_url=config.base_url,
+		)
 		self.tool_registry = create_default_tool_registry(
 			config.tool_config,
 			tools_to_include=config.available_tools
@@ -47,13 +52,18 @@ class SceneUnderstandingAgent(SceneUnderstandingInterface):
 		import torch
 		from daaam.utils.embedding import CLIPHandler, SentenceEmbeddingHandler
 
+		device = "cuda" if torch.cuda.is_available() else "cpu"
 		self.clip_handler = None
 		if config.tool_config.clip_model_name and config.tool_config.clip_backend:
-			self.clip_handler = CLIPHandler(model_name=config.tool_config.clip_model_name, backend=config.tool_config.clip_backend)
+			self.clip_handler = CLIPHandler(
+				model_name=config.tool_config.clip_model_name,
+				backend=config.tool_config.clip_backend,
+				device=device,
+			)
 
 		self.sentence_handler = SentenceEmbeddingHandler(
 			model_name=config.tool_config.sentence_embedding_model_name,
-			device="cuda" if torch.cuda.is_available() else "cpu"
+			device=device
 		)
 
 		# Inject shared handlers into all tools
@@ -154,19 +164,19 @@ class SceneUnderstandingAgent(SceneUnderstandingInterface):
 				parse_input = user_msgs + list(response.output)
 
 				format_instructions = get_response_format_instructions(ResponseFormat)
-				final_response = self.client.responses.parse(
+				final_response, parsed = self._create_parsed_openai_response(
 					model=self.config.model_name,
 					instructions=f"Respond only in the given format. {format_instructions}",
 					input=parse_input,
-					text_format=ResponseFormat,
+					response_format=ResponseFormat,
 				)
 				iteration_data["response"] = final_response
 
 				interaction_history["iterations"].append(iteration_data)
-				interaction_history["final_response"] = final_response.output_parsed
+				interaction_history["final_response"] = parsed
 				messages += final_response.output
 
-				return final_response.output_parsed, interaction_history, messages
+				return parsed, interaction_history, messages
 
 		# Max iterations reached
 		self.logger.warning("Max iterations reached without final answer")
@@ -178,19 +188,100 @@ class SceneUnderstandingAgent(SceneUnderstandingInterface):
 		})
 
 		format_instructions = get_response_format_instructions(ResponseFormat)
-		final_response = self.client.responses.parse(
+		final_response, parsed = self._create_parsed_openai_response(
 			model=self.config.model_name,
 			instructions=f"Respond only in the given format. {format_instructions}",
 			input=filtered_messages,
-			text_format=ResponseFormat,
+			response_format=ResponseFormat,
 		)
 		iteration_data["response"] = final_response
 
 		interaction_history["iterations"].append(iteration_data)
-		interaction_history["final_response"] = final_response.output_parsed
+		interaction_history["final_response"] = parsed
 		messages += final_response.output
 
-		return final_response.output_parsed, interaction_history, messages
+		return parsed, interaction_history, messages
+
+	def _create_parsed_openai_response(self, model: str, instructions: str, input: list, response_format: type):
+		"""Create and parse a final OpenAI-compatible response.
+
+		Some OpenAI-compatible providers return valid JSON wrapped in markdown
+		code fences, which the SDK's strict parser rejects. Keep the SDK parser
+		for native support and fall back to local JSON extraction when needed.
+		"""
+		try:
+			response = self.client.responses.parse(
+				model=model,
+				instructions=instructions,
+				input=input,
+				text_format=response_format,
+			)
+			return response, response.output_parsed
+		except Exception as parse_error:
+			if self.config.verbose:
+				self.logger.warning(f"responses.parse failed; retrying with local parser: {parse_error}")
+
+			response = self.client.responses.create(
+				model=model,
+				instructions=instructions,
+				input=input,
+			)
+			text = self._extract_openai_response_text(response)
+			parsed = self._parse_json_text_response(text, response_format)
+			return response, parsed
+
+	def _extract_openai_response_text(self, response) -> str:
+		"""Extract text from a Responses API response."""
+		output_text = getattr(response, "output_text", None)
+		if output_text:
+			return output_text
+
+		text_parts = []
+		for item in getattr(response, "output", []) or []:
+			if getattr(item, "type", None) != "message":
+				continue
+			for content in getattr(item, "content", []) or []:
+				text = getattr(content, "text", None)
+				if text:
+					text_parts.append(text)
+
+		return "\n".join(text_parts)
+
+	@staticmethod
+	def _parse_json_text_response(text: str, response_format: type):
+		"""Parse model text that should contain a JSON object."""
+		cleaned = SceneUnderstandingAgent._strip_json_markdown_fence(text)
+
+		try:
+			data = json.loads(cleaned)
+		except json.JSONDecodeError:
+			data = SceneUnderstandingAgent._extract_first_json_object(cleaned)
+
+		return response_format.model_validate(data)
+
+	@staticmethod
+	def _strip_json_markdown_fence(text: str) -> str:
+		"""Remove a surrounding markdown code fence if present."""
+		cleaned = text.strip()
+		fence_match = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", cleaned, flags=re.DOTALL | re.IGNORECASE)
+		if fence_match:
+			return fence_match.group(1).strip()
+		return cleaned
+
+	@staticmethod
+	def _extract_first_json_object(text: str) -> dict:
+		"""Extract the first valid JSON object from mixed text."""
+		decoder = json.JSONDecoder()
+		for idx, char in enumerate(text):
+			if char != "{":
+				continue
+			try:
+				data, _ = decoder.raw_decode(text[idx:])
+			except json.JSONDecodeError:
+				continue
+			if isinstance(data, dict):
+				return data
+		raise ValueError(f"No valid JSON object found in response text: {text[:500]}")
 
 	def _answer_query_anthropic(self, ResponseFormat: type, query: str, image: Optional[Any] = None):
 		"""Anthropic Messages API tool-calling loop."""

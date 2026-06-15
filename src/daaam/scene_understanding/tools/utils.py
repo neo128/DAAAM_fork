@@ -35,6 +35,14 @@ class UnifiedObject:
 	semantic_label: int
 
 
+def _feature_array(value: Any) -> Optional[np.ndarray]:
+	if value is None:
+		return None
+	if hasattr(value, "__len__") and len(value) == 0:
+		return None
+	return np.array(value)
+
+
 def extract_background_objects(scene_graph: sdsg.DynamicSceneGraph) -> Dict[int, UnifiedObject]:
 	"""Extract all background objects from scene graph as UnifiedObject instances.
 
@@ -147,6 +155,8 @@ def precompute_unified_embeddings(
 	"""
 	embeddings_list = []
 	obj_id_to_idx = {}
+	use_clip = bool(config.clip_model_name and config.clip_backend)
+	use_sentence = config.sentence_weight > 0
 
 	for idx, obj in enumerate(unified_objects):
 		features = features_dict.get(str(obj.semantic_label))
@@ -156,14 +166,20 @@ def precompute_unified_embeddings(
 
 		clip_feature = features.get('clip_feature')
 		sentence_feature = features.get('sentence_embedding_feature')
+		clip_embedding = _feature_array(clip_feature) if use_clip else None
+		sentence_embedding = _feature_array(sentence_feature) if use_sentence else None
 
-		if not clip_feature or not sentence_feature:
+		if use_clip and clip_embedding is None:
+			continue
+		if use_sentence and sentence_embedding is None:
+			continue
+		if clip_embedding is None and sentence_embedding is None:
 			continue
 
 		# Combine embeddings
 		embedding = get_combined_embedding(
-			clip_embedding=np.array(clip_feature),
-			sentence_embedding=np.array(sentence_feature),
+			clip_embedding=clip_embedding,
+			sentence_embedding=sentence_embedding,
 			clip_weight=config.clip_weight,
 			sentence_weight=config.sentence_weight
 		)

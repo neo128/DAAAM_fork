@@ -130,7 +130,12 @@ def export_tensorrt(onnx_path, engine_path, im_shape, workspace_gb=4, fp16=False
 	else:
 		config.max_workspace_size = workspace
 
-	flag = 1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH)
+	# TensorRT 10+ uses explicit batch networks by default and removed
+	# EXPLICIT_BATCH from NetworkDefinitionCreationFlag.
+	if hasattr(trt.NetworkDefinitionCreationFlag, "EXPLICIT_BATCH"):
+		flag = 1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH)
+	else:
+		flag = 0
 	network = builder.create_network(flag)
 	parser = trt.OnnxParser(network, logger)
 

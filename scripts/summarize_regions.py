@@ -1,6 +1,8 @@
 import numpy as np
 import spark_dsg as sdsg
 import click
+import json
+import re
 import yaml
 from pathlib import Path
 from openai import OpenAI
@@ -69,6 +71,51 @@ class RegionSummary(BaseModel):
 	reasoning: str = Field(..., description="The reasoning behind the summary")
 	region_label: str = Field(..., description="The label of the region")
 	region_description: str = Field(..., description="A brief description of the region")
+
+
+def parse_region_summary_text(text: str) -> RegionSummary:
+	"""Parse a region summary from JSON, fenced JSON, or YAML-like text."""
+	cleaned = text.strip()
+	fence_match = re.search(r"```(?:json)?\s*(.*?)\s*```", cleaned, re.DOTALL | re.IGNORECASE)
+	if fence_match:
+		cleaned = fence_match.group(1).strip()
+
+	candidates = [cleaned]
+	json_match = re.search(r"\{.*\}", cleaned, re.DOTALL)
+	if json_match:
+		candidates.insert(0, json_match.group(0))
+
+	last_error = None
+	for candidate in candidates:
+		try:
+			data = json.loads(candidate)
+		except Exception as exc:
+			last_error = exc
+			try:
+				data = yaml.safe_load(candidate)
+			except Exception as yaml_exc:
+				last_error = yaml_exc
+				continue
+
+		if isinstance(data, dict):
+			return RegionSummary.model_validate(data)
+
+	raise ValueError(f"Could not parse RegionSummary from model response: {last_error}")
+
+
+def response_to_text(response: Any) -> str:
+	"""Extract text from OpenAI-compatible Responses API objects."""
+	output_text = getattr(response, "output_text", None)
+	if output_text:
+		return output_text
+
+	text_parts = []
+	for item in getattr(response, "output", []) or []:
+		for content in getattr(item, "content", []) or []:
+			text = getattr(content, "text", None)
+			if text:
+				text_parts.append(text)
+	return "\n".join(text_parts)
 
 
 def sample_diverse_objects(
@@ -285,31 +332,21 @@ def summarize_region(
 		RegionSummary object or None on failure
 	"""
 	user_prompt = user_template.format(**region_data)
+	format_instruction = (
+		"Return only valid JSON with exactly these string fields: "
+		"reasoning, region_label, region_description. Do not wrap it in markdown."
+	)
 
 	for attempt in range(max_retries):
 		try:
-			response = client.responses.parse(
+			response = client.responses.create(
 				model=model_name,
 				input=[
-					{"role": "system", "content": system_prompt},
+					{"role": "system", "content": f"{system_prompt}\n\n{format_instruction}"},
 					{"role": "user", "content": user_prompt}
 				],
-				text_format=RegionSummary
 			)
-
-			if response.status == "incomplete":
-				print(f"  Warning: Incomplete response for region {region_data['region_id']}: {response.incomplete_details}")
-				continue
-
-			if hasattr(response, 'output_parsed') and response.output_parsed:
-				return response.output_parsed
-
-			# extract from output
-			if hasattr(response, 'output') and len(response.output) > 0:
-				content = response.output[0].content[0]
-				if hasattr(content, 'type') and content.type == 'refusal':
-					print(f"  Warning: Model refused for region {region_data['region_id']}: {content.refusal}")
-					return None
+			return parse_region_summary_text(response_to_text(response))
 
 		except Exception as e:
 			print(f"  Attempt {attempt+1}/{max_retries} failed: {e}")
@@ -330,8 +367,23 @@ def summarize_region(
 @click.option(
 	'--model-name',
 	type=str,
+	envvar='DAAAM_MODEL_NAME',
 	default="gpt-5-nano",
 	help='Name of the OpenAI model to use.'
+)
+@click.option(
+	'--openai-api-key',
+	type=str,
+	default=None,
+	envvar=['OPENAI_API_KEY', 'DAAAM_API_KEY'],
+	help='OpenAI-compatible API key. Defaults to OPENAI_API_KEY or DAAAM_API_KEY.'
+)
+@click.option(
+	'--base-url',
+	type=str,
+	default=None,
+	envvar=['OPENAI_BASE_URL', 'DAAAM_BASE_URL'],
+	help='OpenAI-compatible base URL. Defaults to OPENAI_BASE_URL or DAAAM_BASE_URL.'
 )
 @click.option(
 	'--n-samples',
@@ -351,8 +403,12 @@ def summarize_region(
 	default='clustered_dsg.json',
 	help='Scene graph filename for structure (default: clustered_dsg.json)'
 )
-def main(data_dir: str, model_name: str, n_samples: int, feature_key: str, scene_graph_file: str):
+def main(data_dir: str, model_name: str, openai_api_key: Optional[str], base_url: Optional[str], n_samples: int, feature_key: str, scene_graph_file: str):
 	"""Summarize regions in the scene graph using OpenAI structured outputs."""
+	if not openai_api_key:
+		raise click.ClickException(
+			"OpenAI-compatible API key is required. Pass --openai-api-key or set OPENAI_API_KEY/DAAAM_API_KEY."
+		)
 
 	# load data
 	sg_path = Path(data_dir) / scene_graph_file
@@ -392,7 +448,7 @@ def main(data_dir: str, model_name: str, n_samples: int, feature_key: str, scene
 	with open(user_template_path, 'r') as f:
 		user_template = f.read()
 
-	client = OpenAI()
+	client = OpenAI(api_key=openai_api_key, base_url=base_url)
 
 	region_summaries = []
 	all_region_ids = set(objs_by_region.keys()) | set(bg_objs_by_region.keys())
