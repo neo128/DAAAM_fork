@@ -1,6 +1,51 @@
 from types import SimpleNamespace
+import sys
+import types
 
 import numpy as np
+
+
+def _install_static_visualizer_import_stubs():
+	if "dotenv" not in sys.modules:
+		dotenv = types.ModuleType("dotenv")
+		dotenv.load_dotenv = lambda *args, **kwargs: None
+		sys.modules["dotenv"] = dotenv
+
+	if "rerun" not in sys.modules:
+		rerun = types.ModuleType("rerun")
+		rerun.ViewCoordinates = SimpleNamespace(RIGHT_HAND_Z_UP=object())
+		sys.modules["rerun"] = rerun
+
+	if "spark_dsg" not in sys.modules:
+		spark_dsg = types.ModuleType("spark_dsg")
+
+		class _DsgLayers:
+			OBJECTS = "OBJECTS"
+			PLACES = "PLACES"
+			ROOMS = "ROOMS"
+			BUILDINGS = "BUILDINGS"
+			AGENTS = "AGENTS"
+
+			@staticmethod
+			def name_to_layer_id(layer_name):
+				return {
+					_DsgLayers.OBJECTS: 2,
+					_DsgLayers.PLACES: 3,
+					_DsgLayers.ROOMS: 4,
+					_DsgLayers.BUILDINGS: 5,
+					_DsgLayers.AGENTS: 6,
+				}[layer_name]
+
+		spark_dsg.DynamicSceneGraph = object
+		spark_dsg.DsgLayers = _DsgLayers
+		spark_dsg.NodeSymbol = object
+		spark_dsg.SceneGraphNode = object
+		spark_dsg.LayerView = object
+		spark_dsg.BoundingBoxType = object
+		sys.modules["spark_dsg"] = spark_dsg
+
+
+_install_static_visualizer_import_stubs()
 
 from daaam.utils.static_visualizer import (
 	build_cumulative_node_bins,
@@ -8,6 +53,7 @@ from daaam.utils.static_visualizer import (
 	build_sensor_time_node_bins,
 	get_node_first_observed_seconds,
 )
+from daaam.utils import static_visualizer
 
 
 class _Metadata:
@@ -151,3 +197,19 @@ def test_build_mesh_face_chunks_can_use_external_time_origin():
 	assert [(round(t, 3), triangles.tolist()) for t, _, _, triangles in chunks] == [
 		(2.5, [[0, 1, 2]]),
 	]
+
+
+def test_normalize_vertex_colors_preserves_8bit_colors():
+	colors = np.array(
+		[
+			[49, 48, 54],
+			[255, 128, 0],
+		],
+		dtype=np.uint8,
+	)
+
+	assert hasattr(static_visualizer, "_normalize_vertex_colors")
+	normalized = static_visualizer._normalize_vertex_colors(colors)
+
+	assert normalized.dtype == np.uint8
+	assert normalized.tolist() == [[49, 48, 54], [255, 128, 0]]

@@ -483,6 +483,51 @@ class HydraPipelineRunner:
 		if corrections_processed > 0:
 			self.stats["corrections_applied"] += corrections_processed
 			self.logger.debug(f"Applied {corrections_processed} corrections")
+
+	def _sync_hydra_stats(self) -> None:
+		"""Refresh runner statistics from Hydra's latest stats."""
+		if not self.hydra:
+			return
+
+		try:
+			hydra_stats = self.hydra.get_stats()
+			self.stats.update({
+				"hydra_frames_processed": hydra_stats.get("frames_processed", 0),
+				"dsg_nodes": hydra_stats.get("dsg_nodes", 0),
+				"dsg_edges": hydra_stats.get("dsg_edges", 0)
+			})
+		except Exception as e:
+			self.logger.warning(f"Failed to sync Hydra stats: {e}")
+
+	def _sync_scene_graph_from_hydra(self, full_update: bool = True) -> bool:
+		"""Push the latest Hydra DSG binary into DAAAM's scene graph service."""
+		if not self.hydra:
+			return False
+		if not hasattr(self, "orchestrator") or not hasattr(self.orchestrator, "scene_graph_service"):
+			self.logger.debug("Cannot sync Hydra DSG - scene graph service is not available")
+			return False
+
+		try:
+			graph_data = self.hydra.get_dsg_update()
+			if not graph_data:
+				self.logger.debug("No Hydra DSG update available for scene graph service")
+				return False
+
+			self.orchestrator.scene_graph_service.update_scene_graph(
+				graph_data,
+				full_update=full_update,
+			)
+			self.stats["dsg_bridge_last_update_bytes"] = len(graph_data)
+			self.stats["dsg_bridge_last_full_update"] = full_update
+			self.logger.info(
+				"Synced Hydra DSG into scene graph service "
+				f"({len(graph_data)} bytes, full_update={full_update})"
+			)
+			return True
+		except Exception as e:
+			self.stats["dsg_bridge_last_error"] = str(e)
+			self.logger.warning(f"Failed to sync Hydra DSG into scene graph service: {e}")
+			return False
 	
 	def _compute_final_stats(self) -> None:
 		"""Compute final processing statistics."""
@@ -504,14 +549,9 @@ class HydraPipelineRunner:
 				np.sum(self.stats["hydra_processing_times"])
 			)
 		
-		# Get final Hydra statistics
-		if self.hydra:
-			hydra_stats = self.hydra.get_stats()
-			self.stats.update({
-				"hydra_frames_processed": hydra_stats.get("frames_processed", 0),
-				"dsg_nodes": hydra_stats.get("dsg_nodes", 0),
-				"dsg_edges": hydra_stats.get("dsg_edges", 0)
-			})
+		# Get final Hydra statistics and try one end-of-run DSG bridge update.
+		self._sync_hydra_stats()
+		self._sync_scene_graph_from_hydra(full_update=True)
 		
 		# Get health status from orchestrator
 		try:
@@ -523,6 +563,12 @@ class HydraPipelineRunner:
 	def _save_results(self) -> None:
 		"""Save processing results to output directory."""
 		import json
+
+		# Save Hydra results first. Hydra updates DSG counts after writing dsg.json,
+		# so runner stats must be refreshed after this call.
+		if self.hydra:
+			self.hydra.save_results()
+			self._sync_hydra_stats()
 		
 		# Save statistics
 		stats_file = self.output_dir / "processing_stats.json"
@@ -549,7 +595,3 @@ class HydraPipelineRunner:
 		config_file = self.output_dir / "cv_pipeline_config.yaml"
 		self.config.to_yaml(str(config_file))
 		self.logger.info(f"Saved daaam configuration to {config_file}")
-		
-		# Save Hydra results
-		if self.hydra:
-			self.hydra.save_results()

@@ -9,10 +9,14 @@ import logging
 from datetime import datetime
 
 try:
+	from spark_dsg import DynamicSceneGraph
+except ImportError:
+	DynamicSceneGraph = None
+
+try:
 	import hydra_python
 	from hydra_python import HydraPipeline, make_camera, set_glog_dir, set_glog_level
 	from hydra_python.pipeline import load_pipeline
-	from spark_dsg import DynamicSceneGraph
 	from .config_loader import load_hydra_config
 	HYDRA_AVAILABLE = True
 except ImportError:
@@ -68,6 +72,7 @@ class HydraIntegration:
 		self.pipeline = None
 		self.camera = None
 		self.dsg = DynamicSceneGraph()
+		self._dsg_update_capabilities_logged = False
 		
 		# Statistics
 		self.stats = {
@@ -258,11 +263,53 @@ class HydraIntegration:
 			Binary DSG data or None if not available
 		"""
 		try:
-			if self.pipeline:
-				# Get DSG from pipeline
-				# Note: Actual API may differ - this is a placeholder
-				# You may need to save and load the DSG to get binary data
+			if not self.pipeline:
+				self.logger.debug("Cannot export DSG update - Hydra pipeline is not initialized")
 				return None
+
+			graph = None
+			try:
+				graph = getattr(self.pipeline, "graph", None)
+				if callable(graph):
+					graph = graph()
+			except Exception as e:
+				self.logger.debug(f"Hydra pipeline.graph is not directly accessible: {e}")
+
+			if graph is not None and hasattr(graph, "to_binary"):
+				graph_data = graph.to_binary(False)
+				if graph_data:
+					self.logger.debug(f"Exported Hydra DSG update ({len(graph_data)} bytes)")
+					return graph_data
+				self.logger.warning("Hydra graph.to_binary() returned empty data")
+				return graph_data
+
+			save_graph = getattr(self.pipeline, "save_graph", None)
+			if callable(save_graph):
+				snapshot_path = self.output_dir / "dsg_bridge_snapshot.json"
+				self.output_dir.mkdir(parents=True, exist_ok=True)
+				save_graph(str(snapshot_path), False)
+				graph = DynamicSceneGraph.load(snapshot_path)
+				graph_data = graph.to_binary(False)
+				if graph_data:
+					self.logger.debug(
+						"Exported Hydra DSG update via save_graph fallback "
+						f"({len(graph_data)} bytes)"
+					)
+					return graph_data
+				self.logger.warning("Hydra save_graph fallback produced empty DSG binary")
+				return graph_data
+
+			if not getattr(self, "_dsg_update_capabilities_logged", False):
+				candidates = [
+					name for name in dir(self.pipeline)
+					if any(token in name.lower() for token in ("graph", "dsg", "binary", "save"))
+				]
+				self.logger.info(
+					"Hydra pipeline does not expose graph.to_binary(); "
+					f"available graph-related attributes: {candidates}"
+				)
+				self._dsg_update_capabilities_logged = True
+			return None
 		except Exception as e:
 			self.logger.error(f"Error getting DSG update: {e}")
 			return None

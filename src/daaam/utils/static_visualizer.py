@@ -170,6 +170,25 @@ def _normalize_vertex_attributes(values, vertex_count: int, expected_width: int 
 	return values
 
 
+def _normalize_vertex_colors(values):
+	"""Normalize vertex colors to Rerun-style uint8 RGB values."""
+	if values is None:
+		return None
+
+	colors = np.asarray(values)
+	if colors.ndim == 2 and colors.shape[1] > 3:
+		colors = colors[:, :3]
+
+	if colors.size == 0:
+		return colors.astype(np.uint8, copy=False)
+
+	colors = np.nan_to_num(colors, nan=0.0, posinf=255.0, neginf=0.0)
+	if np.issubdtype(colors.dtype, np.floating) and np.min(colors) >= 0.0 and np.max(colors) <= 1.0:
+		colors = colors * 255.0
+
+	return np.clip(np.rint(colors), 0, 255).astype(np.uint8)
+
+
 def _normalize_triangle_indices(triangle_indices):
 	"""Normalize Spark-style 3xM face arrays to Rerun-style Mx3 arrays."""
 	triangle_indices = np.asarray(triangle_indices, dtype=np.uint32)
@@ -194,6 +213,7 @@ def build_mesh_face_chunks(
 	vertex_times = np.asarray(vertex_times, dtype=float)
 	vertex_positions = _normalize_vertex_attributes(vertex_positions, len(vertex_times), expected_width=3)
 	vertex_colors = _normalize_vertex_attributes(vertex_colors, len(vertex_times), expected_width=3)
+	vertex_colors = _normalize_vertex_colors(vertex_colors)
 	triangle_indices = _normalize_triangle_indices(triangle_indices)
 
 	if len(triangle_indices) == 0 or len(vertex_times) == 0 or num_bins <= 0:
@@ -891,7 +911,7 @@ class StaticDSGVisualizer:
 			vertex_positions = vertices[:3, :].T.astype(np.float32)
 			vertex_colors = None
 			if vertices.shape[0] >= 6:
-				vertex_colors = (vertices[3:6, :].T * 255).astype(np.uint8)
+				vertex_colors = _normalize_vertex_colors(vertices[3:6, :].T)
 
 			num_vertices = vertex_positions.shape[0]
 			print(f"Collecting mesh vertex timestamps for {num_vertices} vertices...")
@@ -1136,8 +1156,7 @@ class StaticDSGVisualizer:
 			# Check if we have color information
 			vertex_colors = None
 			if vertices.shape[0] >= 6:
-				# Colors are in rows 3-5, scale from [0,1] to [0,255]
-				vertex_colors = (vertices[3:6, :].T * 255).astype(np.uint8)
+				vertex_colors = _normalize_vertex_colors(vertices[3:6, :].T)
 			
 			# Transpose faces to get Nx3 array
 			triangle_indices = faces.T.astype(np.uint32)
@@ -1626,7 +1645,7 @@ class StaticDSGVisualizer:
 			vertex_positions = pos + vertices[:3, :].T + np.array([0, 0, z_offset])
 			vertex_colors = None
 			if vertices.shape[0] >= 6:
-				vertex_colors = (vertices[3:6, :].T * 255).astype(np.uint8)
+				vertex_colors = _normalize_vertex_colors(vertices[3:6, :].T)
 			
 			triangle_indices = faces.T
 			
