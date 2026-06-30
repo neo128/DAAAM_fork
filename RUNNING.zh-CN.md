@@ -54,7 +54,7 @@ CODa/
 脚本位置：[run_coda_depth_estimation.py](https://github.com/nicogorlo/FoundationStereo/blob/master/scripts/run_coda_depth_estimation.py)
 
 ```bash
-cd /path/to/FoundationStereo
+cd /home/user/Code/FoundationStereo
 pip install -r requirements.txt --no-build-isolation --no-deps
 pip install xformers==0.0.33 --index-url https://download.pytorch.org/whl/cu128
 python scripts/run_coda_depth_estimation.py \

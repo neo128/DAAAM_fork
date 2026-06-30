@@ -1,387 +1,277 @@
-# ZED-M room01 数据快速开始
+# ZED-M data 数据快速开始
 
 本文面向这组数据：
 
+
+
+## FoundationStereo-深度估计
+
+对于数据集，可以通过 `cam0` 和 `cam1` 之间的双目视差来估计深度。
+使用 [FoundationStereo](https://github.com/NVlabs/FoundationStereo) 预先估计深度。
+下面提供使用该模型运行深度估计的说明。
+脚本位置：[run_coda_depth_estimation.py](https://github.com/nicogorlo/FoundationStereo/blob/master/scripts/run_coda_depth_estimation.py)
+
+
+
+
 ```bash
-/home/user/datasets/zedm_daaam_room01
+cd /home/user/Code/FoundationStereo
+pip install -r requirements.txt --no-build-isolation --no-deps
+pip install xformers==0.0.33 --index-url https://download.pytorch.org/whl/cu128
+
+
+conda activate foundation_stereo
+export ZEDM_DATA_root=/home/user/datasets/zedm_daaam_ui/zed260616-124558
+
+python scripts/run_coda_depth_estimation.py \
+  --dataset_folder "$ZEDM_DATA_root" \
+  --sequence_id 000000
+
 ```
+
+关键参数：
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--dataset_folder` | *（必需）* | CODa 数据集根路径 |
+| `--sequence_id` | *（必需）* | CODa 序列编号 |
+| `--save_format` | `png` | 输出格式（`png` 或 `npz`） |
+| `--depth_skip` | `1` | 每 N 帧处理一次 |
+| `--batch_size` | `1` | 并行校正 batch 大小 |
+
+这会将深度图写入 `CODa/3d_raw_estimated/`（或配置的输出目录）。下一步中，dataloader 会通过 `depth_source:=3d_raw_estimated` 读取该目录。
+
 
 结论先说清楚：这组数据结构完整，能被 DAAAM 的 `ImageSequenceDataset` 直接读取，也已经验证可以跑通 DAAAM + Hydra 的短序列 smoke test。它适合用来验证流程，但如果目标是得到稳定、高质量的 room-level DSG 和后续语义查询结果，建议重采一版，因为当前 pose 中有几处明显跳变。
 
-## 1. 数据体检结论
+## Hydra
 
-### 完整性
+ Hydra 主要是 **3D 几何建图 + 动态场景图 DSG 后端**。它不是负责“看图起名字”的模型，语义名字是 DAM grounding 做的；Hydra 负责把 RGB-D、位姿、mask/track 这些东西融合成一个空间图。
 
-| 项目 | 当前结果 | 评价 |
-| --- | --- | --- |
-| 数据大小 | 约 1.4 GiB | OK |
-| RGB | 900 张，`rgb/000000.png` 到 `rgb/000899.png` | OK |
-| Depth | 900 个，`depth/000000.npy` 到 `depth/000899.npy` | OK |
-| Pose | `pose/poses.txt` 900 行，`pose/poses_7d.txt` 900 行 | OK |
-| 分辨率 | RGB/depth 均为 640 x 480 | OK |
-| 相机内参 | `fx=489.25, fy=489.25, cx=318.88, cy=237.56` | OK |
-| 深度单位 | `camera_info.json` notes 中写明 meter | OK，运行时用 `--depth-scale 1.0` |
-| 位姿约定 | notes 中写明 `world_T_left_camera` | OK |
-| 缺帧 | RGB 缺 0，depth 缺 0 | OK |
-
-当前目录结构已经符合 DAAAM image sequence loader：
+在这个项目里可以这样分工：
 
 ```text
-zedm_daaam_room01/
-  rgb/*.png
-  depth/*.npy
-  pose/poses.txt
-  pose/poses_7d.txt
-  camera_info.json
+FoundationStereo / ZED depth  -> 提供深度
+FastSAM                  -> 分割 mask
+BotSort / ReID           -> 跟踪物体
+DAM-3B                   -> 给物体生成文字描述
+Hydra                    -> 把这些结果融合成 3D 场景图 DSG
 ```
 
-### 质量风险
+Hydra 的核心作用：
 
-深度总体可用，但不是每帧都理想：
+1. **融合多帧 RGB-D 几何**
+   用相机位姿 + 深度，把每帧局部点云/mesh 累积成全局 3D map。
 
-| 指标 | 当前结果 | 影响 |
-| --- | --- | --- |
-| depth 有效率 | median 78.26%，mean 78.03% | 可跑 |
-| depth 有效率低于 60% | 39/900 帧 | 部分帧建图质量会下降 |
-| RGB 过曝帧 | 36/900 帧亮区超过 20% | 可能影响分割和描述 |
-| RGB 偏暗帧 | 23/900 帧暗区超过 10% | 可能影响分割和描述 |
-| 模糊/低纹理帧 | 36/900 帧 Laplacian variance 低于 20 | 可能影响分割、tracking |
-| 位姿总路径 | 约 11.27 m | 可跑 |
-| 相邻位姿跳变 | 5 处超过 25 cm，最大 90.6 cm | 主要风险，会影响 Hydra map/DSG |
+2. **生成 3D object nodes**
+   DAAAM 给 Hydra 提供物体 mask、track、semantic id 后，Hydra 会把多帧观测聚合成 3D object 节点，比如一个显示器、键盘、椅子的 3D bbox/mesh。
 
-pose 跳变位置：
+3. **维护 Dynamic Scene Graph**
+   输出 `objects / places / rooms / buildings / traversability` 等层级结构。你这次结果里主要有：
+   ```text
+   layer 2: objects
+   layer 3 partition 2: traversability
+   ```
 
-```text
-162 -> 163: 0.906 m
-379 -> 380: 0.318 m
-809 -> 810: 0.374 m
-813 -> 814: 0.289 m
-852 -> 853: 0.310 m
-```
+4. **输出可视化/评估产物**
+   例如：
+   - [backend/dsg.json](/home/user/Code/DAAAM/output/zed260616_124558_foundation_depth5/out_20260616_132728/hydra_output/backend/dsg.json)：Hydra 核心 DSG
+   - [backend/mesh.ply](/home/user/Code/DAAAM/output/zed260616_124558_foundation_depth5/out_20260616_132728/hydra_output/backend/mesh.ply)：3D mesh
+   - `layer_*_statistics.csv`：各图层节点变化
+   - `timing_stats.csv`：Hydra 各模块耗时
 
-判断：当前数据可以先跑 DAAAM 流程；如果要做可靠实验、论文图、稳定语义查询或评估指标，建议重采。
+5. **给 DAAAM final DSG 提供空间骨架**
+   DAAAM 最终的 `out_*/dsg.json` 是在 Hydra DSG 基础上，再加 DAM 语义 correction 和 background objects。
 
-## 2. 环境
+对应代码入口大致是：
 
-所有命令默认从 DAAAM 仓库根目录执行：
+- Hydra 封装：[integration.py](/home/user/Code/DAAAM/src/daaam/hydra/integration.py)
+- DAAAM/Hydra 双 pipeline runner：[runner.py](/home/user/Code/DAAAM/src/daaam/hydra/runner.py)
+
+一句话总结：**Hydra 在项目里负责“把一堆 2D 观测变成可用的 3D 空间场景图”；DAM 负责物体叫什么，Hydra 负责物体在三维世界里是什么节点、在哪里、怎么组成地图。**
+
+
+
+## 交互式问答
+
+先准备环境：
 
 ```bash
 cd /home/user/Code/DAAAM
-source ~/ros2_ws/.venv/bin/activate
+
+source /home/user/ros2_ws/.venv/bin/activate
 source /opt/ros/jazzy/setup.bash
-source ~/ros2_ws/install/setup.bash
-source ~/.config/daaam/daaam.env
+source /home/user/ros2_ws/install/setup.bash
+source /home/user/.config/daaam/daaam.env
+
+export PYTHONPATH=src:.
 ```
 
-设置路径变量：
+我已经帮你生成好了 query-ready DSG：
 
 ```bash
-export ZEDM_DATA=/home/user/datasets/zedm_daaam_room01
-export HYDRA_CONFIG=/home/user/ros2_ws/install/daaam_ros/share/daaam_ros/config/hydra_config/coda_dataset_khronos.yaml
-export LABELSPACE_YAML=/home/user/ros2_ws/install/daaam_ros/share/daaam_ros/config/labels_pseudo.yaml
-export LABELSPACE_CSV=/home/user/ros2_ws/install/daaam_ros/share/daaam_ros/config/labels_pseudo.csv
+/home/user/Code/DAAAM/output/zed260616_124558_foundation_depth5/out_20260616_132728/zed_query_dsg.json
 ```
 
-确认 Python、OpenCV、Hydra Python 可用：
+启动交互式问答：
 
 ```bash
-which python
-python --version
-python -c "import cv2, hydra_python; print('python/cv2/hydra OK')"
+python scripts/demo_query.py \
+  --dsg-path /home/user/Code/DAAAM/output/zed260616_124558_foundation_depth5/out_20260616_132728/zed_query_dsg.json \
+  --start-time 0.0 \
+  --openai-api-key "${OPENAI_API_KEY:-$DAAAM_API_KEY}" \
+  --base-url "${OPENAI_BASE_URL:-$DAAAM_BASE_URL}" \
+  --model-name "${DAAAM_MODEL_NAME:-qwen3.7-plus}"
 ```
 
-`hydra_python` import 时可能会打印几行 `Cannot register already existent type` 的红色日志；只要最后看到 `python/cv2/hydra OK`，这不是阻塞问题。
-
-如果这里报 `libhydra.so` 找不到，通常是没有先 source ROS workspace：
-
-```bash
-source /opt/ros/jazzy/setup.bash
-source ~/ros2_ws/install/setup.bash
-```
-
-## 3. 快速检查数据
-
-检查文件数量：
-
-```bash
-find "$ZEDM_DATA/rgb" -maxdepth 1 -type f -name '*.png' | wc -l
-find "$ZEDM_DATA/depth" -maxdepth 1 -type f -name '*.npy' | wc -l
-wc -l "$ZEDM_DATA/pose/poses.txt" "$ZEDM_DATA/pose/poses_7d.txt"
-```
-
-期望都是 900。
-
-检查 DAAAM loader 能读：
-
-```bash
-python scripts/run_pipeline.py "$ZEDM_DATA" \
-  --dataset-type ImageSequenceDataset \
-  --depth-scale 1.0 \
-  --fps 30 \
-  --max-frames 1 \
-  --dry-run \
-  --output-dir /tmp/daaam_zedm_room01_dry_run
-```
-
-成功时会看到：
+进入后可以问：
 
 ```text
-Loaded 900 frames from dataset
-Dry run complete
+Find monitors in the scene.
 ```
 
-注意：当前 `ImageSequenceDataset` 不读取真实时间戳文件，而是按 `idx / fps` 生成时间戳，所以 `--fps 30` 应该改成实际采集帧率。
+或：
 
-## 4. 10 帧 smoke test
+```text
+What objects are visible in the scene?
+```
 
-这条命令用于确认 DAAAM、FastSAM、ReID、Hydra 都能跑起来。它刻意关闭频繁 grounding，只做短流程验证。
+非交互式跑一个问题：
 
 ```bash
-python scripts/run_pipeline.py "$ZEDM_DATA" \
-  --config config/pipeline_config.yaml \
-  --dataset-type ImageSequenceDataset \
-  --dataset-name zedm_room01 \
-  --depth-scale 1.0 \
-  --fps 30 \
-  --max-frames 10 \
-  --hydra-config-path "$HYDRA_CONFIG" \
-  --labelspace-path "$LABELSPACE_YAML" \
-  --labelspace-colors "$LABELSPACE_CSV" \
-  --depth-lb 0.05 \
-  --depth-ub 20.0 \
-  --query-interval-frames 999999 \
-  --config-overrides workers.assignment_config.min_obs_per_track=999999 \
-  --no-wait-workers \
-  --no-progress
+printf 'Find monitors in the scene.\n\n' | python scripts/demo_query.py \
+  --dsg-path /home/user/Code/DAAAM/output/zed260616_124558_foundation_depth5/out_20260616_132728/zed_query_dsg.json \
+  --start-time 0.0 \
+  --openai-api-key "${OPENAI_API_KEY:-$DAAAM_API_KEY}" \
+  --base-url "${OPENAI_BASE_URL:-$DAAAM_BASE_URL}" \
+  --model-name "${DAAAM_MODEL_NAME:-qwen3.7-plus}"
 ```
 
-当前已验证这条命令可以完成：
-
-```text
-Frames processed: 10/900
-Tracks created: 9
-Results saved to: /home/user/Code/DAAAM/output/zedm_room01/out_20260611_172012
-```
-
-Hydra 产物里有可读 DSG：
-
-```text
-output/zedm_room01/out_20260611_172012/hydra_output/backend/dsg.json
-```
-
-这次 10 帧 smoke 的 `backend/dsg.json` 有 60 个节点、44 条边。
-
-## 5. 跑完整 900 帧
-
-先用“建图优先”模式跑完整序列。这个模式适合检查轨迹、mesh、Hydra DSG，不会频繁触发 DAM grounding。
+如果要重新生成 `zed_query_dsg.json`：
 
 ```bash
-python scripts/run_pipeline.py "$ZEDM_DATA" \
-  --config config/pipeline_config.yaml \
-  --dataset-type ImageSequenceDataset \
-  --dataset-name zedm_room01 \
-  --depth-scale 1.0 \
-  --fps 30 \
-  --max-frames 900 \
-  --hydra-config-path "$HYDRA_CONFIG" \
-  --labelspace-path "$LABELSPACE_YAML" \
-  --labelspace-colors "$LABELSPACE_CSV" \
-  --depth-lb 0.05 \
-  --depth-ub 20.0 \
-  --query-interval-frames 999999 \
-  --config-overrides workers.assignment_config.min_obs_per_track=999999 \
-  --no-wait-workers
+python scripts/prepare_zed_query_dsg.py \
+  --run-dir /home/user/Code/DAAAM/output/zed260616_124558_foundation_depth5/out_20260616_132728 \
+  --dsg-file out_20260616_132730/dsg.json \
+  --corrections-file out_20260616_132730/corrections.yaml \
+  --output-file zed_query_dsg.json \
+  --sentence-model-name sentence-transformers/sentence-t5-large
 ```
 
-如果要尝试 DAM grounding，去掉上面两项：
+### 交互式问答举例
+
+下面用你的问题 **“给出所有显示器坐标及位置”** 举一个完整执行流。这里的“坐标”指 DSG 里 object node 的 `position=[x,y,z]`，单位米，坐标系是这次重建/轨迹使用的世界坐标系。
+
+**输入问题**
+你在交互式问答里输入：
 
 ```text
---query-interval-frames 999999
---config-overrides workers.assignment_config.min_obs_per_track=999999
+给出所有显示器坐标及位置
 ```
 
-也可以显式设为更正常的节奏：
+程序入口是 [scripts/demo_query.py](/home/user/Code/DAAAM/scripts/demo_query.py:205)，它会把这句话传给：
 
-```bash
-python scripts/run_pipeline.py "$ZEDM_DATA" \
-  --config config/pipeline_config.yaml \
-  --dataset-type ImageSequenceDataset \
-  --dataset-name zedm_room01 \
-  --depth-scale 1.0 \
-  --fps 30 \
-  --max-frames 900 \
-  --hydra-config-path "$HYDRA_CONFIG" \
-  --labelspace-path "$LABELSPACE_YAML" \
-  --labelspace-colors "$LABELSPACE_CSV" \
-  --depth-lb 0.05 \
-  --depth-ub 20.0 \
-  --query-interval-frames 90
+```python
+agent.answer_query(TextResponse, question)
 ```
 
-`config/pipeline_config.yaml` 已经把 `num_grounding_workers` 设为 1，比默认 dataclass 的 4 个 worker 更适合本机调试。
-
-## 6. 找输出目录
-
-`--dataset-name zedm_room01` 会让 standalone runner 写到：
-
-```bash
-export RUN_DIR=$(ls -td output/zedm_room01/out_* | head -1)
-echo "$RUN_DIR"
-```
-
-主要产物：
+**第 1 步：加载地图和工具**
+启动时已经加载：
 
 ```text
-$RUN_DIR/final_stats.json
-$RUN_DIR/processing_stats.json
-$RUN_DIR/cv_pipeline_config.yaml
-$RUN_DIR/hydra_output/backend/dsg.json
-$RUN_DIR/hydra_output/backend/dsg_with_mesh.json
-$RUN_DIR/hydra_output/backend/mesh.ply
-$RUN_DIR/hydra_output/frontend/dsg.json
-$RUN_DIR/out_*/corrections.yaml
-$RUN_DIR/out_*/clip_features.pkl
+zed_query_dsg.json
 ```
 
-注意：当前 standalone 路径下，顶层 `final_stats.json` 里的 `dsg_nodes` 可能显示 0，因为 DSG 由 Hydra 保存。判断图是否生成，应查看：
-
-```bash
-python - <<'PY'
-import json
-from pathlib import Path
-run_dir = Path(__import__("os").environ["RUN_DIR"])
-p = run_dir / "hydra_output/backend/dsg.json"
-data = json.loads(p.read_text())
-print(p)
-print("nodes:", len(data.get("nodes", [])))
-print("edges:", len(data.get("edges", [])))
-PY
-```
-
-## 7. 可视化
-
-先做无 GUI 加载测试：
-
-```bash
-python scripts/run_static_visualizer.py \
-  --dsg "$RUN_DIR/hydra_output/backend/dsg.json" \
-  --color-map config/labels_pseudo.csv \
-  --no-spawn
-```
-
-当前已验证 raw Hydra DSG 可以被可视化器读取。10 帧 smoke 中，可视化器能加载 60 个节点、44 条边。
-
-打开 Rerun viewer：
-
-```bash
-python scripts/run_static_visualizer.py \
-  --dsg "$RUN_DIR/hydra_output/backend/dsg.json" \
-  --color-map config/labels_pseudo.csv \
-  --spawn
-```
-
-## 8. 当前查询链路限制
-
-CODa 的查询流程见 [QUICKSTART.zh-CN.md](QUICKSTART.zh-CN.md)，它使用的是已经后处理好的：
+这个文件里不只保存 DSG 节点，还保存了物体描述和语义向量。问答工具注册在 [registry.py](/home/user/Code/DAAAM/src/daaam/scene_understanding/tools/registry.py:69)，这类问题最核心会用：
 
 ```text
-clustered_dsg_with_summaries.json
+get_matching_subjects
 ```
 
-ZED-M standalone 目前会生成 Hydra 的：
+它的作用是：根据文字描述，在 DSG 物体中做语义相似度检索。
+
+**第 2 步：大模型理解问题**
+大模型看到中文问题后，大概率会把目标理解成：
 
 ```text
-hydra_output/backend/dsg.json
+Find all computer monitors / display screens in the scene.
 ```
 
-以及 DAAAM 的：
+然后它不会自己遍历 JSON，而是发起工具调用。典型工具调用类似：
+
+```json
+{
+  "name": "get_matching_subjects",
+  "arguments": {
+    "description": "computer monitor or display screen",
+    "sort_by": "relevance"
+  }
+}
+```
+
+这个调用逻辑在 [services.py](/home/user/Code/DAAAM/src/daaam/scene_understanding/services.py:121)：模型先返回 `function_call`，程序再执行本地工具。
+
+**第 3 步：工具做本地语义检索**
+`get_matching_subjects` 的核心在 [get_matching_subjects.py](/home/user/Code/DAAAM/src/daaam/scene_understanding/tools/get_matching_subjects.py:104)：
+
+1. 把 query 文本 `"computer monitor or display screen"` 编成向量。
+2. 取出 DSG 里每个物体的预计算向量。
+3. 做点积相似度：
+
+```python
+scores = self._object_embeddings @ query_embedding
+```
+
+4. 按相似度排序。
+5. 返回默认 top-k，当前配置是 20 条：[config.py](/home/user/Code/DAAAM/src/daaam/scene_understanding/config.py:45)。
+
+每个返回对象格式大概是：
+
+```json
+{
+  "id": "o(7998392938210000898)",
+  "name": "A flat-panel computer monitor with a thin black bezel...",
+  "position": [-0.182, -0.074, 1.985],
+  "first_observed": 0.0,
+  "last_observed": 3.4667,
+  "is_background": true,
+  "semantic_score": 0.83
+}
+```
+
+**第 4 步：模型整理最终答案**
+工具返回一批候选后，大模型会筛掉明显不是显示器的项，比如 “television” 或 “desk with monitor stand” 这类边界项，然后组织成自然语言答案。
+
+基于我直接从你当前 `zed_query_dsg.json` 抽到的 monitor/screen 候选，答案会长得类似这样：
 
 ```text
-out_*/corrections.yaml
-out_*/clip_features.pkl
+场景中检测到多个显示器候选，坐标如下，单位为米：
+
+1. 显示器，位置 [-0.182, -0.074, 1.985]
+2. 显示器，位置 [-0.447, -0.017, 1.146]
+3. 显示器，位置 [2.004, -0.111, 0.821]
+4. 显示器，位置 [2.087, -0.069, 0.681]
+5. 显示器，位置 [1.795, 0.232, 0.407]
+6. 显示器，位置 [3.557, 0.185, -0.409]
+7. 显示器，位置 [4.291, 0.545, -0.884]
+8. 显示器，位置 [3.000, 0.154, -2.244]
+9. 显示器，位置 [2.900, 0.144, -1.296]
+10. 显示器，位置 [1.008, 0.005, -2.298]
+...
 ```
 
-但现有 `scripts/demo_query.py` 还默认依赖 CODa `seq-id` 和后处理后的 `clustered_dsg_with_summaries.json`。所以这组 ZED-M 数据当前可以跑建图、tracking、segmentation 和 Hydra DSG 可视化，但还不是一条“直接 demo_query”的完整查询链路。要让 ZED-M 进入查询链路，需要后续补一个 bridge：把 Hydra DSG、DAAAM corrections/CLIP features、区域聚类和 region summaries 合并成 query demo 期望的 DSG。
+**一个关键限制**
+你问的是“所有显示器”，但当前交互工具默认是 **top-20 语义匹配**，不是严格 SQL 式全量过滤。你的 DSG 里我用字符串粗筛能看到约 25 个包含 `monitor/display/screen` 的候选，其中有些可能是重复观测、电视、桌面描述或误检。
 
-## 9. 采集程序优化建议
-
-建议重采或补采前，优先优化采集程序。当前数据最大问题不是目录格式，而是 pose 中出现了 relocalization/reset 式跳变；这个问题应该在程序里检测、记录或切分，而不是依赖事后人工猜测。
-
-采集程序建议：
-
-- 写出真实 `timestamps.txt`，每行一个 frame timestamp；同时在 `camera_info.json` 里记录实际 fps、时间戳单位和时间源。
-- 对 RGB、depth、pose 使用同一个 frame id 原子写入；任一模态缺失时跳过整帧或写入 manifest 标记，不要留下错位编号。
-- 保存 `manifest.jsonl`，每帧记录 `frame_id`、`timestamp`、RGB 路径、depth 路径、pose 是否有效、ZED tracking state、depth valid ratio、曝光/增益等关键状态。
-- 在采集时实时计算相邻 pose delta；30 Hz 下建议 p95 小于 5 cm，单帧超过 15-20 cm 时打 warning，超过 25 cm 时自动切分为新 sequence 或标记 `pose_reset=true`。
-- 记录 ZED positional tracking 的状态、置信度、relocalization/reset 事件；如果 SDK 报 tracking lost/relocalized，应在 manifest 中保留事件边界。
-- 保留 pose 坐标系约定，例如 `world_T_left_camera`，并记录 image frame、depth frame、camera optical frame 的关系；如果有 extrinsics，也写入 `camera_info.json`。
-- 明确 depth 单位并保持统一；当前是米，所以 DAAAM 用 `--depth-scale 1.0`。如果程序以后导出毫米，必须在 metadata 中写明并让运行命令改为 `--depth-scale 1000`。
-- 采集时生成 depth 质量统计：每帧 valid ratio、min/median/p95/max depth、NaN/0 比例；低于阈值的帧写入 manifest，方便后处理剔除。
-- 采集时生成 RGB 质量统计：mean brightness、dark ratio、saturation ratio、Laplacian sharpness；这些是程序质检字段，不是人工采集动作。
-- 保留原始 ZED `.svo` 或 ROS bag，并在导出 image sequence 时保存导出脚本版本、SDK 版本、相机序列号和配置参数。
-- 采集结束后自动运行完整性检查，确认 RGB/depth/pose/timestamp 行数一致、分辨率一致、pose 矩阵合法、四元数归一、无大跳变；失败时直接输出 `quality_report.json`。
-
-建议交付格式可以继续用当前 image sequence：
+所以交互式问答的真实逻辑是：
 
 ```text
-dataset_name/
-  rgb/000000.png
-  depth/000000.npy
-  pose/poses.txt
-  pose/poses_7d.txt
-  timestamps.txt
-  camera_info.json
+中文问题
+ -> 大模型转成语义检索意图
+ -> 调用 get_matching_subjects
+ -> 本地 DSG 向量相似度检索
+ -> 返回 top-k 候选及坐标
+ -> 大模型筛选/汇总成人话答案
 ```
 
-也可以给 ROS bag，推荐 topic 至少包括：
-
-```text
-/cam0/rgb_image
-/cam0/depth_image
-/cam0/camera_info
-/tf
-/tf_static
-```
-
-## 10. 常见问题
-
-### `No module named cv2`
-
-没有进入 ROS venv：
-
-```bash
-source ~/ros2_ws/.venv/bin/activate
-```
-
-### `libhydra.so: cannot open shared object file`
-
-没有加载 ROS install：
-
-```bash
-source /opt/ros/jazzy/setup.bash
-source ~/ros2_ws/install/setup.bash
-```
-
-### FastSAM 路径报 `checkpoints/checkpoints`
-
-`--sam-model` 不要写 `checkpoints/fastsam/...`。如果手动传，应该写：
-
-```text
-fastsam/FastSAM-x-640x480.engine
-```
-
-不过本文命令使用 `config/pipeline_config.yaml`，通常不需要手动传 `--sam-model`。
-
-### Hydra import 出现重复注册红色日志
-
-类似 `Cannot register already existent type 'cosine'` 的日志在当前环境里会出现，但 import 和 pipeline 仍能成功。判断是否失败看命令退出码，以及是否继续打印 `Hydra pipeline initialized successfully` 或 `python/cv2/hydra OK`。
-
-### 输出目录没有出现在 `--output-dir`
-
-standalone runner 在传了 `--dataset-name zedm_room01` 时会使用 ROS 风格目录：
-
-```text
-output/zedm_room01/out_YYYYMMDD_HHMMSS
-```
-
-这属于当前 runner 的行为。
+如果你想要“严格列出所有 description 里含 monitor 的节点”，那最好写一个专门脚本直接遍历 DSG；如果你想要“自然语言问答”，就用现在这个交互工具。
