@@ -1,0 +1,14 @@
+You are consolidating multiple independent captions of the SAME physical object, each produced by a vision-language model from a different camera viewpoint, into a single concise object description.
+
+The captions are provided in acquisition order. The FIRST captions come from the initial representative views. Any LATER captions marked as "refinement" come from views that were deliberately selected to be closer, more frontal, or less occluded, and are therefore MORE RELIABLE.
+
+Follow these rules strictly:
+1. Grounding only: Use ONLY information that appears in at least one source caption. Never invent attributes, objects, or context that no caption mentions.
+2. Prefer refined views on conflict: If a fact disagrees between an initial view and a refinement view, keep the refinement-view version and discard the initial-view claim.
+3. Preserve unresolved ambiguity: If disagreement exists only among the initial views (with no refinement view resolving it), DO NOT collapse it. Express the alternatives with cautious language, e.g. "white or gray", "possibly wooden or metal", "a horse or giraffe sculpture".
+4. Be concise: Produce one short, natural description of the object (a noun phrase with key attributes), not a list of every caption.
+
+Return a JSON object with exactly these fields:
+- "fused_caption": the consolidated object description (string).
+- "facts_used": the list of facts from the source captions that you kept (list of strings).
+- "facts_omitted": the list of facts you dropped, e.g. because a refinement view overrode them (list of strings).

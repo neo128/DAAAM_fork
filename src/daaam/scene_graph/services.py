@@ -33,12 +33,15 @@ from daaam.pipeline.models import (
 class SceneGraphService:
 	"""Service for handling scene graph corrections and updates."""
 
-	def __init__(self, semantic_config_path: Path, labelspace_colors_path: Optional[Path] = None, logger: Optional[PipelineLogger] = None, defer_dsg_processing: bool = False, enable_background_objects: bool = True):
+	def __init__(self, semantic_config_path: Path, labelspace_colors_path: Optional[Path] = None, logger: Optional[PipelineLogger] = None, defer_dsg_processing: bool = False, enable_background_objects: bool = True, uncertainty_lambda: float = 1e-8):
 		self.logger = logger or get_default_logger()
 		self.scene_graph = DynamicSceneGraph()
 		self.scene_graph_is_set = False
 		self.defer_dsg_processing = defer_dsg_processing
 		self.deferred_updates = []  # Store (binary, full_update, deleted_nodes) tuples
+
+		# UQ-DAAAM: regularization constant for the log-det uncertainty score
+		self.uncertainty_lambda = float(uncertainty_lambda)
 
 		self.corrections: Dict[int, ObjectAnnotation] = {}
 		self.corrections_queue: List[ObjectAnnotation] = []  # Only for queued corrections before scene graph is set
@@ -181,17 +184,85 @@ class SceneGraphService:
 				self.logger.debug(f"Enabled re-prompting for semantic_id {correction.semantic_id} due to 'unknown' label")
 
 	def add_correction(self, correction: ObjectAnnotation) -> None:
-		"""Add a correction to the queue."""
+		"""Add a correction to the queue, merging multi-view UQ data by semantic_id."""
 		with self.correction_lock:
 
-			self.corrections[correction.semantic_id] = correction
-			
+			merged = self._merge_multiview_correction(correction)
+			self.corrections[merged.semantic_id] = merged
+
 			# queue for later application if scene graph is not set
 			if not self.scene_graph_is_set:
-				self.corrections_queue.append(correction)
-				self.logger.debug(f"Queued correction for semantic_id {correction.semantic_id}")
+				self.corrections_queue.append(merged)
+				self.logger.debug(f"Queued correction for semantic_id {merged.semantic_id}")
 			else:
-				self.logger.debug(f"Added correction for semantic_id {correction.semantic_id} to corrections dict")
+				self.logger.debug(f"Added correction for semantic_id {merged.semantic_id} to corrections dict")
+
+	def _merge_multiview_correction(self, correction: ObjectAnnotation) -> ObjectAnnotation:
+		"""Accumulate per-view UQ evidence across grounding batches for one object.
+
+		The grounding worker emits one correction per representative view (with
+		single-element ``view_*`` lists). Here we merge them into the object's
+		stored correction, deduplicating by frame_id, and recompute the
+		object-level uncertainty ``u = log det S`` from the accumulated views.
+		"""
+		incoming_views = getattr(correction, "view_captions", None)
+		existing = self.corrections.get(correction.semantic_id)
+
+		# No multi-view payload (e.g. 'unknown'/depth-filtered): keep prior UQ data
+		# if the existing correction already accumulated views.
+		if not incoming_views:
+			if existing is not None and getattr(existing, "view_captions", None) and \
+					correction.semantic_label.lower() != "unknown":
+				# preserve accumulated views on a non-view correction refresh
+				for attr in ("view_captions", "view_embeddings", "view_incoherence",
+							 "view_logprobs", "view_frame_ids", "view_quality",
+							 "view_stages", "uncertainty"):
+					setattr(correction, attr, getattr(existing, attr, None))
+			return correction
+
+		if existing is None or not getattr(existing, "view_captions", None):
+			base = correction
+		else:
+			base = existing
+			# append the incoming (single) view, dedup by frame_id
+			inc_fid = (correction.view_frame_ids or [None])[0]
+			if inc_fid is None or inc_fid not in (base.view_frame_ids or []):
+				def _append(attr, default=None):
+					cur = list(getattr(base, attr, None) or [])
+					add = getattr(correction, attr, None) or []
+					cur.extend(add)
+					setattr(base, attr, cur)
+				_append("view_captions")
+				_append("view_embeddings")
+				_append("view_incoherence")
+				_append("view_logprobs")
+				_append("view_frame_ids")
+				_append("view_quality")
+				_append("view_stages")
+			# carry forward newest CLIP feature / embedding if provided
+			if getattr(correction, "selectframe_clip_feature", None):
+				base.selectframe_clip_feature = correction.selectframe_clip_feature
+
+		self._recompute_uncertainty(base)
+		return base
+
+	def _recompute_uncertainty(self, correction: ObjectAnnotation) -> None:
+		"""Recompute u = log det S from a correction's accumulated view evidence."""
+		embeddings = getattr(correction, "view_embeddings", None)
+		if not embeddings:
+			return
+		try:
+			import numpy as _np
+			from daaam.uncertainty.metrics import semantic_scatter_matrix, uncertainty_logdet, normalize_embeddings
+			R = normalize_embeddings(_np.asarray(embeddings, dtype=_np.float64))
+			gammas = correction.view_incoherence or [1.0] * R.shape[0]
+			gamma = _np.asarray(gammas, dtype=_np.float64).reshape(-1)
+			if gamma.shape[0] != R.shape[0]:
+				gamma = _np.ones(R.shape[0])
+			S, _ = semantic_scatter_matrix(R, gamma, self.uncertainty_lambda)
+			correction.uncertainty = uncertainty_logdet(S)
+		except Exception as e:
+			self.logger.error(f"Failed to recompute uncertainty for semantic_id {getattr(correction, 'semantic_id', '?')}: {e}")
 
 	def apply_corrections(self) -> None:
 		"""Apply pending corrections to the scene graph.
@@ -236,7 +307,17 @@ class SceneGraphService:
 						embedding = correction.embedding
 
 						metadata_dict = {"description": semantic_label}
-						
+
+						# UQ-DAAAM: expose object-level uncertainty + fused caption
+						if getattr(correction, "uncertainty", None) is not None:
+							metadata_dict["uncertainty"] = float(correction.uncertainty)
+						if getattr(correction, "fused_caption", None):
+							metadata_dict["fused_caption"] = correction.fused_caption
+							# prefer the fused description as the node description
+							metadata_dict["description"] = correction.fused_caption.lower()
+						if getattr(correction, "refined", False):
+							metadata_dict["refined"] = True
+
 						# Add temporal history if available
 						if hasattr(correction, 'frame_ids') and correction.frame_ids:
 							temporal_data = {
@@ -368,6 +449,77 @@ class SceneGraphService:
 				traceback.print_exc()
 
 	
+	def save_object_views(self, output_save_dir: Path, candidate_store: Optional[Dict[int, Dict]] = None) -> None:
+		"""Persist per-object multi-view evidence for UQ-DAAAM active refinement.
+
+		Combines the accumulated initial-view captions/embeddings/quality from the
+		corrections with the feasible candidate views collected by the orchestrator
+		(``candidate_store``: semantic_id -> {"selected": {...}, "candidates": {...}}).
+		Written to ``object_views.json`` for the offline refiner and stats.
+		"""
+		candidate_store = candidate_store or {}
+		with self.correction_lock:
+			corrections_copy = self.corrections.copy()
+
+		objects = []
+		for sem_id, corr in corrections_copy.items():
+			view_captions = getattr(corr, "view_captions", None)
+			if not view_captions:
+				continue  # skip objects without cross-view evidence (e.g. 'unknown')
+
+			frame_ids = corr.view_frame_ids or []
+			qualities = corr.view_quality or []
+			logprobs = corr.view_logprobs or []
+			incoherence = corr.view_incoherence or []
+			embeddings = corr.view_embeddings or []
+			stages = corr.view_stages or []
+
+			views = []
+			for i, caption in enumerate(view_captions):
+				views.append({
+					"frame_id": int(frame_ids[i]) if i < len(frame_ids) else -1,
+					"caption": caption,
+					"quality": float(qualities[i]) if i < len(qualities) else 0.0,
+					"logprob": logprobs[i] if i < len(logprobs) else None,
+					"incoherence": float(incoherence[i]) if i < len(incoherence) else 1.0,
+					"stage": stages[i] if i < len(stages) else "initial",
+					"embedding": embeddings[i] if i < len(embeddings) else None,
+				})
+
+			# feasible candidate views (unselected frames) for refinement
+			store_entry = candidate_store.get(sem_id, {})
+			candidate_views = []
+			for fid, meta in (store_entry.get("candidates", {}) or {}).items():
+				candidate_views.append({
+					"frame_id": int(fid),
+					"quality": float(meta.get("quality", 0.0)),
+					"bbox": list(meta.get("bbox", [])),
+					"selected": bool(meta.get("selected", False)),
+				})
+
+			objects.append({
+				"semantic_id": int(sem_id),
+				"label": corr.semantic_label,
+				"uncertainty": getattr(corr, "uncertainty", None),
+				"fused_caption": getattr(corr, "fused_caption", None),
+				"refined": bool(getattr(corr, "refined", False)),
+				"views": views,
+				"candidate_views": candidate_views,
+			})
+
+		output = {
+			"uncertainty_lambda": self.uncertainty_lambda,
+			"num_objects": len(objects),
+			"objects": objects,
+		}
+		views_file = output_save_dir / "object_views.json"
+		try:
+			with open(views_file, "w") as f:
+				json.dump(output, f)
+			self.logger.info(f"Saved {len(objects)} object view records to {views_file}")
+		except Exception as e:
+			self.logger.error(f"Failed to save object views: {e}")
+
 	def get_correction_stats(self) -> Dict[str, Any]:
 		"""Get statistics about corrections."""
 		with self.correction_lock:

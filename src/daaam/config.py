@@ -52,6 +52,11 @@ class AssignmentWorkerConfig:
 	position_score_weight: float = 0.5  # Weight for position score in optimization
 	size_score_weight: float = 0.5  # Weight for size score in optimization
 
+	# UQ-DAAAM: multi-view assignment (r representative views per object)
+	views_per_object: int = 1  # r; 1 preserves original single-view DAAAM behavior
+	min_views_per_object: int = 1  # minimum views required when feasible
+	emit_candidate_views: bool = False  # emit feasible candidate views for refinement
+
 @dataclass
 class DAMGroundingWorkerConfig:
 	"""Configuration for DAM (Describe Anything Model) grounding workers."""
@@ -68,6 +73,28 @@ class DAMGroundingWorkerConfig:
 	selectframe_clip_model_name: str = "ViT-L-14"
 	selectframe_clip_model_dataset: str = "openai"
 	selectframe_clip_backend: str = "openclip"  # "openclip" or "pe" (Perception Encoder)
+
+	# UQ-DAAAM: object-level cross-view uncertainty
+	enable_uncertainty: bool = False  # compute per-view logprobs + gamma weights
+	uncertainty_alpha: float = 1.0  # incoherence scaling (0 disables gamma)
+	uncertainty_lambda: float = 1e-8  # log-det regularization
+
+
+@dataclass
+class UncertaintyConfig:
+	"""Configuration for UQ-DAAAM object-level uncertainty & active refinement."""
+	enable: bool = False  # master switch for uncertainty scoring + refinement
+	alpha: float = 1.0  # incoherence weight scaling
+	lam: float = 1e-8  # log-det regularization constant lambda
+	views_per_object: int = 3  # r representative views per object
+	min_views_per_object: int = 2  # minimum required views
+	budget_B: int = 2  # per-object refinement budget
+	percentile: float = 20.0  # top-percentile threshold for refinement
+	threshold_tau: Optional[float] = None  # explicit threshold (overrides percentile)
+	calibration_path: Optional[str] = None  # path to a saved calibration.json
+	fuse_online: bool = True  # fuse multi-view captions during shutdown
+	fusion_model: str = "qwen3.7-plus"  # LLM for caption fusion (must exist on the configured gateway)
+	refinement_timeout: float = 300.0  # seconds budget for online refinement
 
 
 @dataclass
@@ -134,6 +161,7 @@ class PipelineConfig:
 	dataset: DatasetConfig = field(default_factory=DatasetConfig)
 	scene_graph: SceneGraphConfig = field(default_factory=SceneGraphConfig)
 	hydra: HydraConfig = field(default_factory=HydraConfig)
+	uncertainty: UncertaintyConfig = field(default_factory=UncertaintyConfig)
 	semantic_config_path: str = "config/labels_pseudo.yaml"
 	labelspace_colors_path: str = "config/labels_pseudo.csv"
 	hierarchical_optimization: bool = True
@@ -158,6 +186,7 @@ class PipelineConfig:
 		dataset_config = DatasetConfig(**data.get('dataset', {}))
 		scene_graph_config = SceneGraphConfig(**data.get('scene_graph', {}))
 		hydra_config = HydraConfig(**data.get('hydra', {}))
+		uncertainty_config = UncertaintyConfig(**data.get('uncertainty', {}))
 		
 		# Handle workers config with nested worker-specific configs
 		workers_data = data.get('workers', {})
@@ -175,7 +204,7 @@ class PipelineConfig:
 		
 		# Extract top-level config
 		top_level = {k: v for k, v in data.items()
-					if k not in ['segmentation', 'tracking', 'grounding', 'workers', 'depth', 'dataset', 'scene_graph', 'hydra']}
+					if k not in ['segmentation', 'tracking', 'grounding', 'workers', 'depth', 'dataset', 'scene_graph', 'hydra', 'uncertainty']}
 		
 		config = cls(
 			segmentation=segmentation_config,
@@ -186,6 +215,7 @@ class PipelineConfig:
 			dataset=dataset_config,
 			scene_graph=scene_graph_config,
 			hydra=hydra_config,
+			uncertainty=uncertainty_config,
 			**top_level
 		)
 		
@@ -206,6 +236,7 @@ class PipelineConfig:
 			'depth': self.depth.__dict__,
 			'dataset': self.dataset.__dict__,
 			'hydra': self.hydra.__dict__,
+			'uncertainty': self.uncertainty.__dict__,
 			'semantic_config_path': self.semantic_config_path,
 			'labelspace_colors_path': self.labelspace_colors_path,
 			'hierarchical_optimization': self.hierarchical_optimization,

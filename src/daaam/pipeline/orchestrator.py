@@ -58,12 +58,16 @@ class PipelineOrchestrator:
 		self.tracking_service = TrackingService(config.tracking, logger)
 		self.assignment_service = AssignmentService(config.workers, logger)
 		self.grounding_service = GroundingService(config.workers, logger)
+		# UQ-DAAAM: propagate the top-level uncertainty block into worker sub-configs
+		self._sync_uncertainty_config()
+
 		self.scene_graph_service = SceneGraphService(
 			Path(config.semantic_config_path),
 			Path(config.labelspace_colors_path),
 			logger,
 			defer_dsg_processing=config.scene_graph.defer_dsg_processing,
 			enable_background_objects=config.scene_graph.enable_background_objects,
+			uncertainty_lambda=getattr(config, "uncertainty", None).lam if getattr(config, "uncertainty", None) else 1e-8,
 		)
 		
 		# state management
@@ -133,12 +137,42 @@ class PipelineOrchestrator:
 		self.object_3d_positions: Dict[int, List[Dict]] = {}  # semantic_id -> list of position observations
 		self.sent_position_frame_ids: Dict[int, Set[int]] = {}  # semantic_id -> set of sent frame_ids (for incremental updates)
 
+		# UQ-DAAAM: per-object multi-view metadata for active refinement.
+		# semantic_id -> {"selected": {frame_id: quality}, "candidates": {frame_id: {"quality", "bbox"}}}
+		self.object_view_store: Dict[int, Dict] = {}
+		# semantic_id -> number of representative views dispatched to grounding
+		self.object_view_counts: Dict[int, int] = {}
+
 		# Thread lock for safe concurrent access
 		self._state_lock = threading.RLock() # handles recent_frames_buffer, object_labels, prompted_track_ids, prompted_track_semantic_map, temporal history
 
 		# Semantic update callback
 		self.semantic_update_callback = None
 	
+	def _sync_uncertainty_config(self) -> None:
+		"""Propagate the top-level ``uncertainty`` block into worker sub-configs.
+
+		Keeps a single source of truth (config.uncertainty) while the assignment
+		and grounding workers read their multi-view / uncertainty parameters from
+		their own sub-config dicts.
+		"""
+		uq = getattr(self.config, "uncertainty", None)
+		if uq is None or not getattr(uq, "enable", False):
+			return
+		acfg = self.config.workers.assignment_config
+		acfg.views_per_object = uq.views_per_object
+		acfg.min_views_per_object = uq.min_views_per_object
+		acfg.emit_candidate_views = True
+
+		gcfg = self.config.workers.dam_grounding_config
+		gcfg.enable_uncertainty = True
+		gcfg.uncertainty_alpha = uq.alpha
+		gcfg.uncertainty_lambda = uq.lam
+		self.logger.info(
+			f"UQ-DAAAM enabled: r={uq.views_per_object}, B={uq.budget_B}, alpha={uq.alpha}, "
+			f"lambda={uq.lam}, fuse_online={uq.fuse_online}"
+		)
+
 	def _setup_scene_graph_integration(self) -> None:
 		"""Setup integration between scene graph service and orchestrator."""
 		# Set up re-prompting callback for scene graph service
@@ -293,7 +327,13 @@ class PipelineOrchestrator:
 		# STEP 4: Best-effort drain of remaining corrections (workers now stopped)
 		self.logger.info("[Shutdown Step 4] Draining correction queue...")
 		final_count = self._drain_correction_queue_safe(timeout=3.0)
-		if final_count > 0:
+		uq_enabled = bool(getattr(self.config, "uncertainty", None) and self.config.uncertainty.enable)
+		if final_count > 0 or uq_enabled:
+			# UQ-DAAAM: score uncertainty + fuse multi-view captions once all
+			# corrections (including the workers' final batch) are in.
+			if uq_enabled:
+				self.logger.info("[Shutdown Step 4] Running UQ-DAAAM uncertainty refinement + fusion...")
+				self._run_uncertainty_refinement()
 			self.logger.info(f"[Shutdown Step 4] Drained {final_count} late corrections, saving again...")
 			self._save_all_data()
 
@@ -307,6 +347,106 @@ class PipelineOrchestrator:
 				self.logger.error(f"Error disabling async processing: {e}")
 
 		self.logger.info("[Shutdown] Pipeline orchestrator stopped successfully")
+
+	def _run_uncertainty_refinement(self) -> None:
+		"""UQ-DAAAM shutdown step: score uncertainty, (dry) refine, and fuse captions.
+
+		Builds per-object multi-view records from accumulated corrections + the
+		candidate-view store, runs the active refiner to compute u and flag
+		uncertain objects (URR/Delta_u stats), and fuses the multi-view captions
+		into a single description written back to each correction (and thereby to
+		the DSG node metadata via apply_corrections). Full VLM re-acquisition of
+		new views is delegated to the offline scripts/uq_refine_scene_graph.py.
+		"""
+		uq = getattr(self.config, "uncertainty", None)
+		if uq is None or not getattr(uq, "enable", False):
+			return
+		if getattr(self, "_uq_refinement_done", False):
+			return
+		self._uq_refinement_done = True
+
+		try:
+			from daaam.uncertainty.refiner import ActiveRefiner, RefinerConfig
+
+			with self.scene_graph_service.correction_lock:
+				corrections = list(self.scene_graph_service.corrections.values())
+			with self._state_lock:
+				view_store = {k: v for k, v in self.object_view_store.items()}
+
+			# assemble object-view records (schema shared with object_views.json)
+			objects = []
+			corr_by_id = {}
+			for corr in corrections:
+				views = getattr(corr, "view_captions", None)
+				if not views:
+					continue
+				sem_id = corr.semantic_id
+				corr_by_id[sem_id] = corr
+				store_entry = view_store.get(sem_id, {})
+				objects.append({
+					"semantic_id": sem_id,
+					"views": [
+						{
+							"caption": (corr.view_captions or [])[i] if i < len(corr.view_captions or []) else "",
+							"embedding": (corr.view_embeddings or [None])[i] if corr.view_embeddings and i < len(corr.view_embeddings) else None,
+							"logprob": (corr.view_logprobs or [None])[i] if corr.view_logprobs and i < len(corr.view_logprobs) else None,
+							"quality": (corr.view_quality or [0.0])[i] if corr.view_quality and i < len(corr.view_quality) else 0.0,
+							"frame_id": (corr.view_frame_ids or [-1])[i] if corr.view_frame_ids and i < len(corr.view_frame_ids) else -1,
+							"stage": (corr.view_stages or ["initial"])[i] if corr.view_stages and i < len(corr.view_stages) else "initial",
+						}
+						for i in range(len(corr.view_captions or []))
+					],
+					"candidate_views": [
+						{"frame_id": int(fid), **meta}
+						for fid, meta in (store_entry.get("candidates", {}) or {}).items()
+					],
+				})
+
+			if not objects:
+				self.logger.info("[UQ] No multi-view objects to refine")
+				return
+
+			refiner = ActiveRefiner(RefinerConfig(
+				alpha=uq.alpha, lam=uq.lam, budget_B=0,  # online: no new VLM queries here
+				percentile=uq.percentile, threshold_tau=uq.threshold_tau,
+			))
+			results, stats = refiner.refine(objects, view_query_fn=None)
+
+			# fuse multi-view captions + write uncertainty back into corrections
+			fuser = None
+			if uq.fuse_online:
+				try:
+					from daaam.uncertainty.fusion import CaptionFuser
+					fuser = CaptionFuser(model_name=uq.fusion_model, root_dir=ROOT_DIR, logger=self.logger)
+				except Exception as e:
+					self.logger.warning(f"[UQ] Fusion unavailable ({e}); storing uncertainty only")
+
+			for res in results:
+				corr = corr_by_id.get(res.semantic_id)
+				if corr is None:
+					continue
+				corr.uncertainty = res.u_post
+				corr.refined = res.refined
+				if fuser is not None and res.captions:
+					try:
+						fused = fuser.fuse(res.captions, res.stages)
+						corr.fused_caption = fused.fused_caption
+					except Exception as e:
+						self.logger.error(f"[UQ] Fusion failed for sem {res.semantic_id}: {e}")
+
+			# persist stats
+			try:
+				import yaml as _yaml
+				with open(self.output_dir / "uq_stats.yaml", "w") as f:
+					_yaml.safe_dump({k: (float(v) if isinstance(v, float) else v) for k, v in stats.items()}, f)
+			except Exception as e:
+				self.logger.error(f"[UQ] Failed to save uq_stats.yaml: {e}")
+
+			self.logger.info(f"[UQ] Refinement/fusion complete: {stats}")
+		except Exception as e:
+			self.logger.error(f"[UQ] Uncertainty refinement step failed: {e}")
+			import traceback
+			traceback.print_exc()
 
 	def _save_all_data(self) -> None:
 		"""Save all pipeline data (corrections, scene graph, CLIP features, perf stats)."""
@@ -322,6 +462,14 @@ class PipelineOrchestrator:
 				self.logger.info("Scene graph data saved")
 			except Exception as e:
 				self.logger.error(f"Error saving scene graph: {e}")
+
+			# UQ-DAAAM: persist per-object multi-view evidence + candidate views
+			try:
+				with self._state_lock:
+					candidate_store = {k: v for k, v in self.object_view_store.items()}
+				self.scene_graph_service.save_object_views(self.output_dir, candidate_store)
+			except Exception as e:
+				self.logger.error(f"Error saving object views: {e}")
 
 		if self.config.grounding.enable_perframe_clip_features:
 			try:
@@ -1045,6 +1193,39 @@ class PipelineOrchestrator:
 				import traceback
 				traceback.print_exc()
 	
+	def _update_object_view_store(self, group_info: SelectedGroup, object_labels: Dict[int, int]) -> None:
+		"""Record selected views and feasible candidate views per object (semantic_id).
+
+		Used by UQ-DAAAM active refinement to rank additional views by the DAAAM
+		view-quality heuristic q_ij without re-solving the assignment BLP.
+		"""
+		try:
+			global_frame_id = group_info.global_frame_id
+			track_quality = group_info.track_quality or {}
+			track_candidate_views = group_info.track_candidate_views or {}
+
+			with self._state_lock:
+				for track_id in group_info.track_ids:
+					semantic_id = object_labels.get(track_id)
+					if semantic_id is None:
+						continue
+					entry = self.object_view_store.setdefault(
+						semantic_id, {"selected": {}, "candidates": {}}
+					)
+					# selected representative view for this (frame, object)
+					entry["selected"][int(global_frame_id)] = float(track_quality.get(track_id, 0.0))
+					self.object_view_counts[semantic_id] = self.object_view_counts.get(semantic_id, 0) + 1
+
+					# feasible candidate views over the rolling window
+					for cand in track_candidate_views.get(track_id, []) or []:
+						entry["candidates"][int(cand.global_frame_id)] = {
+							"quality": float(cand.quality),
+							"bbox": list(cand.bbox),
+							"selected": bool(cand.selected),
+						}
+		except Exception as e:
+			self.logger.error(f"Failed to update object view store: {e}")
+
 	def _process_single_group(self, group_info: SelectedGroup) -> None:
 		"""Process a single selected group for grounding."""
 		try:
@@ -1091,9 +1272,13 @@ class PipelineOrchestrator:
 				tracks=selected_tracks,
 				object_labels=object_labels,
 				frame_id=global_frame_id,
-				timestamp=frame_obj.timestamp
+				timestamp=frame_obj.timestamp,
+				track_quality=(group_info.track_quality or {}),
 			)
 			
+			# record UQ-DAAAM per-object view metadata (selected views + candidates)
+			self._update_object_view_store(group_info, object_labels)
+
 			# send to grounding workers
 			try:
 				self.query_group_queue.put_nowait(prompt_record)

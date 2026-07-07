@@ -41,13 +41,21 @@ workers:
     max_mask_region_area: 307200
     position_score_weight: 0.5
     size_score_weight: 0.5
+    # UQ-DAAAM multi-view assignment (also driven by the top-level `uncertainty` block)
+    views_per_object: 3
+    min_views_per_object: 2
+    emit_candidate_views: true
 
   dam_grounding_config:
     dam_model_path: "nvidia/DAM-3B"
     dam_conv_mode: "v1"
     dam_prompt_mode: "focal_prompt"
     multi_image_min_n_masks: 32
-    sentence_embedding_model_name: ""
+    # UQ-DAAAM requires per-view sentence embeddings (semantic evidence)
+    sentence_embedding_model_name: "sentence-transformers/sentence-t5-xl"
+    enable_uncertainty: true
+    uncertainty_alpha: 1.0
+    uncertainty_lambda: 1.0e-8
     compute_full_image_description: true  # CODA override (generic: false)
     save_grounding_images: true  # CODA override (generic: false)
     save_plain_grounding_images: true  # CODA override (generic: false)
@@ -64,6 +72,27 @@ depth:
 scene_graph:
   defer_dsg_processing: true
   enable_background_objects: True
+
+# UQ-DAAAM object-level uncertainty & budgeted active refinement.
+# When enable=true, the orchestrator syncs r / alpha / lambda into the assignment
+# and grounding worker sub-configs above, computes u = log det S per object, flags
+# objects above the top-`percentile` threshold, fuses their multi-view captions,
+# and writes description/uncertainty/fused_caption into the DSG (+ uq_stats.yaml).
+# Full VLM re-acquisition of extra views is run offline via
+# scripts/uq_refine_scene_graph.py using the persisted object_views.json.
+uncertainty:
+  enable: true
+  alpha: 1.0            # incoherence weight scaling (0 disables gamma)
+  lam: 1.0e-8           # log-det regularization constant lambda
+  views_per_object: 3   # r representative views per object
+  min_views_per_object: 2
+  budget_B: 2           # per-object refinement budget (offline acquisition)
+  percentile: 20        # top-percentile of the uncertainty distribution triggers refinement
+  threshold_tau: null   # explicit threshold overrides percentile when set
+  calibration_path: null
+  fuse_online: true     # fuse multi-view captions during shutdown
+  fusion_model: "qwen3.7-plus"  # must be available on the configured OpenAI-compatible gateway
+  refinement_timeout: 300.0
 
 # Top-level configuration
 semantic_config_path: "config/labels_pseudo.yaml"

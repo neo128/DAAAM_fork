@@ -39,6 +39,38 @@ class ObjectAnnotation(Annotation):
 	selectframe_clip_feature: Optional[List[float]] = Field(
 		default=None, description="CLIP feature vector for the object patch."
 	)
+
+	# --- UQ-DAAAM multi-view semantic memory ---
+	view_captions: Optional[List[str]] = Field(
+		default=None, description="Per-view VLM captions for this object (multi-view)."
+	)
+	view_embeddings: Optional[List[List[float]]] = Field(
+		default=None, description="Per-view L2-normalized caption sentence embeddings."
+	)
+	view_incoherence: Optional[List[float]] = Field(
+		default=None, description="Per-view incoherence weight gamma = exp(alpha*(1-p))."
+	)
+	view_logprobs: Optional[List[Optional[float]]] = Field(
+		default=None, description="Per-view mean per-token log-probability from the VLM."
+	)
+	view_frame_ids: Optional[List[int]] = Field(
+		default=None, description="Global frame IDs of the selected representative views."
+	)
+	view_quality: Optional[List[float]] = Field(
+		default=None, description="Per-view DAAAM view-quality heuristic score q_ij."
+	)
+	view_stages: Optional[List[str]] = Field(
+		default=None, description="Acquisition stage per view: 'initial' or 'refinement'."
+	)
+	uncertainty: Optional[float] = Field(
+		default=None, description="Object-level semantic uncertainty u = log det S."
+	)
+	refined: bool = Field(
+		default=False, description="Whether this object underwent active view refinement."
+	)
+	fused_caption: Optional[str] = Field(
+		default=None, description="Consolidated multi-view description after LLM fusion."
+	)
 	
 class ImageAnnotation(Annotation):
 	"""Classification for an entire image."""

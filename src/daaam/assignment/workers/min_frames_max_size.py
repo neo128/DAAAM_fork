@@ -64,7 +64,8 @@ class MinFramesMaxSizeAssignmentWorker(MinFramesAssignmentWorker):
 			prompted_track_ids,
 			start_frame_count
 			)
-			min_number_frames = len(greedy_selected_groups)
+			# number of distinct frames used by the (multi-cover) greedy solution
+			min_number_frames = len({g.global_frame_id for g in greedy_selected_groups})
 			if not qualified_track_ids:
 				self.worker_logger.warning("WARNING: No qualified tracks found. Skipping optimization.")
 				return None
@@ -91,8 +92,16 @@ class MinFramesMaxSizeAssignmentWorker(MinFramesAssignmentWorker):
 							track_id_to_idx[track.id], local_frame_idx
 						] = self.track_size_reward(track, frame_height, frame_width)
 
+			# UQ-DAAAM: each object gets r_j representative views (r_j <= r,
+			# clamped by the number of frames where it is visible).
+			required_views = np.array([
+				self._required_views(tid, track_observations)
+				for tid in qualified_track_ids_list
+			])
+
 			constraints = []
-			constraints.append(cp.sum(track_frame_vars, axis=1) == 1)
+			# multi-view assignment: sum_i y_ij == r_j  (relaxes the original ==1)
+			constraints.append(cp.sum(track_frame_vars, axis=1) == required_views)
 			for track_id in qualified_track_ids:
 				track_idx = track_id_to_idx[track_id]
 				valid_frames = track_observations[track_id]
@@ -113,6 +122,9 @@ class MinFramesMaxSizeAssignmentWorker(MinFramesAssignmentWorker):
 				"[AssignmentWorker]: optimization problem", self.worker_logger.debug
 			):
 				min_frames = min_number_frames + self.config.get("min_frame_margin_slack", 1)
+				# need at least max_j r_j distinct frames to give each object r_j views
+				min_frames = max(min_frames, int(required_views.max()) if n_tracks else min_frames)
+				min_frames = min(min_frames, n_frames)
 				self.worker_logger.debug(f"Minimum frames from greedy optimization: {min_frames}")
 				constraints.append(cp.sum(frame_vars) == min_frames)
 				obj2 = cp.sum(cp.multiply(track_frame_vars, track_sizes))
@@ -139,6 +151,8 @@ class MinFramesMaxSizeAssignmentWorker(MinFramesAssignmentWorker):
 				selected_frame_indices = np.where(frame_vars.value > 0.5)[0]
 				self.worker_logger.debug(f"Selected frame indices: {selected_frame_indices}")
 
+				# track which (frame, track) pairs are chosen (for candidate view flags)
+				selected_pairs = set()
 				for best_local_frame_idx in selected_frame_indices:
 					assigned_track_indices = np.where(
 						frame_assignments[:, best_local_frame_idx]
@@ -149,16 +163,29 @@ class MinFramesMaxSizeAssignmentWorker(MinFramesAssignmentWorker):
 					]
 					if assigned_track_ids:
 						global_frame_id = start_frame_count + int(best_local_frame_idx)
+						quality_lookup = self._frame_track_quality(
+							tracks_by_frame.get(int(best_local_frame_idx), []),
+							frame_height, frame_width
+						)
 						selected_groups_output.append(
 							SelectedGroup(
 								global_frame_id=global_frame_id,
 								track_ids=assigned_track_ids,
+								track_quality={tid: quality_lookup.get(tid, 0.0) for tid in assigned_track_ids},
 							)
 						)
+						for tid in assigned_track_ids:
+							selected_pairs.add((int(best_local_frame_idx), tid))
 						self.worker_logger.debug(
 							f"Added group: start_frame={start_frame_count}, "
 							f"rel_local_frame_idx={best_local_frame_idx}, tracks={assigned_track_ids}"
 						)
+
+				if self.emit_candidate_views and selected_groups_output:
+					self._attach_candidate_views(
+						selected_groups_output, qualified_track_ids, tracks_by_frame,
+						selected_pairs, frame_height, frame_width, start_frame_count
+					)
 			else:
 				self.worker_logger.warning("Optimization variables have no value, using greedy solution")
 				return greedy_selected_groups
@@ -190,6 +217,7 @@ class MinFramesMaxSizeAssignmentWorker(MinFramesAssignmentWorker):
 		if not frame_dims:
 			self.worker_logger.error("Frame dimensions missing!")
 			return None
+		frame_height, frame_width = frame_dims
 
 		# Build track observations and filter qualified tracks
 		tracks_by_frame = {}
@@ -239,77 +267,74 @@ class MinFramesMaxSizeAssignmentWorker(MinFramesAssignmentWorker):
 			return None
 
 		# DAM assignment logic: minimize frames while covering all tracks
+		# (each track covered r_j times for UQ-DAAAM cross-view captioning).
 		self.worker_logger.debug("Using DAM assignment logic (greedy frame selection)...")
-		
-		uncovered_track_ids = qualified_track_ids.copy()
+
+		remaining_cover = {
+			tid: self._required_views(tid, track_observations)
+			for tid in qualified_track_ids
+		}
+		selected_pairs = set()  # (frame_idx, track_id)
 		selected_groups = []
-		
-		while uncovered_track_ids:
-			# frame that covers the most uncovered tracks
+
+		while any(v > 0 for v in remaining_cover.values()):
+			# frame that covers the most tracks still needing coverage
 			best_local_frame_idx = None
 			best_tracks_in_frame = []
 			best_coverage = 0
-			
+
 			for frame_idx, frame_tracks in tracks_by_frame.items():
-				tracks_in_frame = [t.id for t in frame_tracks if t.id in uncovered_track_ids]
-				
+				tracks_in_frame = [
+					t.id for t in frame_tracks
+					if remaining_cover.get(t.id, 0) > 0
+					and (frame_idx, t.id) not in selected_pairs
+				]
+
 				if len(tracks_in_frame) > best_coverage:
 					best_coverage = len(tracks_in_frame)
 					best_local_frame_idx = frame_idx
 					best_tracks_in_frame = tracks_in_frame
-			
+
 			if best_local_frame_idx is None or not best_tracks_in_frame:
 				self.worker_logger.debug("No more frames can cover remaining tracks.")
 				break
-			
-			# split tracks into batches of N_masks_per_batch (mostly len(best_tracks_in_frame) <= N_masks_per_batch anyway)
+
+			quality_lookup = self._frame_track_quality(
+				tracks_by_frame[best_local_frame_idx], frame_height, frame_width
+			)
+
+			# split tracks into batches of N_masks_per_batch (safeguard)
 			for i in range(0, len(best_tracks_in_frame), self.N_masks_per_batch):
 				batch_tracks = best_tracks_in_frame[i:i + self.N_masks_per_batch]
 				global_frame_id = start_frame_count + int(best_local_frame_idx)
 				selected_groups.append(SelectedGroup(
 					global_frame_id=global_frame_id,
 					track_ids=batch_tracks,
+					track_quality={tid: quality_lookup.get(tid, 0.0) for tid in batch_tracks},
 				))
 				self.worker_logger.debug(f"Added batch: frame_idx={best_local_frame_idx}, tracks={len(batch_tracks)}")
-			
-			# remove covered tracks
-			uncovered_track_ids.difference_update(best_tracks_in_frame)
-			self.worker_logger.debug(f"Covered {len(best_tracks_in_frame)} tracks, {len(uncovered_track_ids)} remaining")
+
+			for tid in best_tracks_in_frame:
+				remaining_cover[tid] -= 1
+				selected_pairs.add((best_local_frame_idx, tid))
+			self.worker_logger.debug(
+				f"Covered {len(best_tracks_in_frame)} tracks at frame {best_local_frame_idx}"
+			)
+
+		if self.emit_candidate_views and selected_groups:
+			self._attach_candidate_views(
+				selected_groups, qualified_track_ids, tracks_by_frame,
+				selected_pairs, frame_height, frame_width, start_frame_count
+			)
 
 		self.worker_logger.info(f"DAM assignment complete. Selected {len(selected_groups)} groups.")
 		return selected_groups, valid_tracks, qualified_track_ids, track_observations, tracks_by_frame
 
 
 	def track_size_reward(self, track: SimplifiedTrack, frame_height: int, frame_width: int) -> float:
+		"""Reward for track selection (DAAAM view-quality heuristic q_ij).
+
+		Rewards tracks that are centered and appropriately sized. Delegates to the
+		shared ``_view_quality`` implementation in the base worker.
 		"""
-		Compute reward for track selection optimized for DAM grounding.
-		
-		Rewards tracks that are:
-		1. Centered in frame (better for VLM grounding)
-		2. Appropriately sized (not too small, not too large)
-		"""
-		min_mask_region_area = self.config.get("min_mask_region_area", 300)
-		position_score_weight = self.config.get("position_score_weight", 0.5)
-		size_score_weight = self.config.get("size_score_weight", 0.5)
-
-		x1, y1, x2, y2 = track.bbox
-		cx = 0.5 * (x1 + x2)
-		cy = 0.5 * (y1 + y2)
-	
-		# Normalized coordinates [0, 1]
-		px = cx / frame_width
-		py = cy / frame_height
-
-		# Compute position entropy (max at center p=0.5, min at edges p={0,1})
-		position_entropy =  -px * np.log(px + 1e-8) - (1-px) * np.log(1-px + 1e-8)
-		position_entropy += -py * np.log(py + 1e-8) - (1-py) * np.log(1-py + 1e-8)
-		
-		# favors centered objects
-		position_score = position_entropy / np.log(4)  # normalize to [0,1]
-
-		# Size score: tanh saturates gracefully for large objects
-		size_score = np.tanh((track.region_area) / (min_mask_region_area * 10.0))
-
-		# self.worker_logger.debug(f"Track {track.id} - Position score: {position_score:.3f}/{position_score_weight}, Size score: {size_score:.3f}/{size_score_weight}")
-
-		return position_score_weight * position_score + size_score_weight * size_score
+		return self._view_quality(track, frame_height, frame_width)

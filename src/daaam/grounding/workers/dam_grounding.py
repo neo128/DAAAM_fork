@@ -380,6 +380,16 @@ class DAMGroundingWorkerMultiImage(DAMGroundingWorkerBase):
 		
 		self.aggregated_records = []
 		self.total_masks = 0
+
+		# UQ-DAAAM: object-level uncertainty configuration
+		self.enable_uncertainty = bool(config.get("enable_uncertainty", False))
+		self.uncertainty_alpha = float(config.get("uncertainty_alpha", 1.0))
+		self.uncertainty_lambda = float(config.get("uncertainty_lambda", 1e-8))
+		if self.enable_uncertainty:
+			self.worker_logger.info(
+				f"[Worker {self.worker_id}] UQ-DAAAM cross-view uncertainty enabled "
+				f"(alpha={self.uncertainty_alpha}, lambda={self.uncertainty_lambda})"
+			)
 	
 	def process_prompt_record(self, prompt_record: PromptRecord) -> Optional[List[ObjectAnnotation]]:
 		"""Process prompt record - aggregate until we have enough masks."""
@@ -433,6 +443,8 @@ class DAMGroundingWorkerMultiImage(DAMGroundingWorkerBase):
 			all_semantic_ids_by_record = []
 			all_clip_features_by_record = []  # Store CLIP features for each record
 			all_timestamps_by_record = []  # Store timestamps for each record
+			all_frame_ids_by_record = []  # Store global frame IDs for each record
+			all_quality_by_record = []  # Store per-semantic q_ij for each record
 			base_filenames = []
 
 			for record in self.aggregated_records:
@@ -440,7 +452,15 @@ class DAMGroundingWorkerMultiImage(DAMGroundingWorkerBase):
 				prompt_tracks = record.tracks
 				object_labels = record.object_labels
 				record_timestamp = record.timestamp
-				
+				record_frame_id = getattr(record, "frame_id", -1)
+				# map track-level q_ij to semantic-level for this frame
+				record_track_quality = getattr(record, "track_quality", None) or {}
+				record_semantic_quality = {
+					object_labels[tid]: q
+					for tid, q in record_track_quality.items()
+					if tid in object_labels
+				}
+
 				pil_frame = PILImage.fromarray(prompt_frame)
 				
 				masks, semantic_ids = prepare_masks_from_tracks(
@@ -475,6 +495,8 @@ class DAMGroundingWorkerMultiImage(DAMGroundingWorkerBase):
 					all_semantic_ids_by_record.append(semantic_ids)
 					all_clip_features_by_record.append(clip_features)
 					all_timestamps_by_record.append(record_timestamp)
+					all_frame_ids_by_record.append(record_frame_id)
+					all_quality_by_record.append(record_semantic_quality)
 
 					# Save grounding image if enabled
 					base_filename = self._save_grounding_image(prompt_frame, masks, semantic_ids, timestamp=record_timestamp)
@@ -493,26 +515,39 @@ class DAMGroundingWorkerMultiImage(DAMGroundingWorkerBase):
 			# DAM Agent
 			# Use smaller max_new_tokens if full image description is included to prevent repetition
 			max_tokens = 196 if self.compute_full_image_description else 512
+			logprobs_by_image = None
 			with performance_measure(f"DAMGroundingWorker {self.worker_id}: dam_agent.query_multi_image_multi_mask", self.worker_logger.debug):
-				descriptions_by_image = self.dam_agent.query_multi_image_multi_mask(
-					image_mask_pairs=image_mask_pairs,
-					query="Describe what you see in this region.",
-					temperature=0.2, 
-					top_p=0.9,
-					max_new_tokens=max_tokens
-				)
+				if self.enable_uncertainty and hasattr(self.dam_agent, "query_multi_image_multi_mask_with_logprobs"):
+					descriptions_by_image, logprobs_by_image = self.dam_agent.query_multi_image_multi_mask_with_logprobs(
+						image_mask_pairs=image_mask_pairs,
+						query="Describe what you see in this region.",
+						temperature=0.2,
+						top_p=0.9,
+						max_new_tokens=max_tokens
+					)
+				else:
+					descriptions_by_image = self.dam_agent.query_multi_image_multi_mask(
+						image_mask_pairs=image_mask_pairs,
+						query="Describe what you see in this region.",
+						temperature=0.2,
+						top_p=0.9,
+						max_new_tokens=max_tokens
+					)
 			
 			self.worker_logger.info(
 				f"[Worker {self.worker_id}] DAM agent returned descriptions for {len(descriptions_by_image)} images"
 			)
 			
-			# ObjectAnnotation objects
+			# ObjectAnnotation objects (one per view; merged per semantic_id downstream)
 			corrections = []
 			for img_idx, descriptions in enumerate(descriptions_by_image):
 				if img_idx < len(all_semantic_ids_by_record):
 					semantic_ids = all_semantic_ids_by_record[img_idx]
 					clip_features = all_clip_features_by_record[img_idx] if img_idx < len(all_clip_features_by_record) else {}
 					record_timestamp = all_timestamps_by_record[img_idx] if img_idx < len(all_timestamps_by_record) else None
+					record_frame_id = all_frame_ids_by_record[img_idx] if img_idx < len(all_frame_ids_by_record) else -1
+					record_quality = all_quality_by_record[img_idx] if img_idx < len(all_quality_by_record) else {}
+					record_logprobs = logprobs_by_image[img_idx] if logprobs_by_image is not None and img_idx < len(logprobs_by_image) else None
 
 					# Save annotations if enabled
 					if img_idx < len(base_filenames) and base_filenames[img_idx] and descriptions:
@@ -523,14 +558,23 @@ class DAMGroundingWorkerMultiImage(DAMGroundingWorkerBase):
 						descriptions, semantic_ids, self.worker_id
 					)
 					
-					# Attach CLIP features to corrections
-					for correction in record_corrections:
+					# Attach CLIP features + per-view UQ metadata to corrections
+					for corr_idx, correction in enumerate(record_corrections):
 						if hasattr(correction, 'semantic_id') and correction.semantic_id in clip_features:
 							correction.selectframe_clip_feature = clip_features[correction.semantic_id]
-							self.worker_logger.debug(
-								f"[Worker {self.worker_id}] Attached CLIP feature to semantic_id {correction.semantic_id}"
-							)
-					
+
+						# annotate the single view represented by this correction
+						if hasattr(correction, 'semantic_id') and correction.semantic_id != -1:
+							caption = correction.semantic_label
+							lp = None
+							if record_logprobs is not None and corr_idx < len(record_logprobs):
+								lp = record_logprobs[corr_idx]
+							correction.view_captions = [caption]
+							correction.view_frame_ids = [int(record_frame_id)]
+							correction.view_quality = [float(record_quality.get(correction.semantic_id, 0.0))]
+							correction.view_logprobs = [lp]
+							correction.view_stages = ["initial"]
+
 					corrections.extend(record_corrections)
 
 			# Clear GPU cache after processing all images
@@ -538,17 +582,8 @@ class DAMGroundingWorkerMultiImage(DAMGroundingWorkerBase):
 				torch.cuda.empty_cache()
 			
 			if corrections:
-				# Add sentence embeddings if handler is available
-				if self.sentence_embedding_handler is not None:
-					texts = [c.semantic_label for c in corrections]
-					embeddings = self.sentence_embedding_handler.extract_text_embeddings_with_format(
-						texts,
-						prefix="an object that looks like '",
-						postfix="'",
-						show_progress=False
-					)
-					for correction, embedding in zip(corrections, embeddings):
-						correction.embedding = embedding.tolist()
+				# Per-view sentence embeddings (semantic evidence for UQ) + incoherence weights
+				self._attach_view_embeddings(corrections)
 				return corrections
 			else:
 				self.worker_logger.warning(f"[Worker {self.worker_id}] Received no valid corrections from DAM agent.")
@@ -569,6 +604,47 @@ class DAMGroundingWorkerMultiImage(DAMGroundingWorkerBase):
 				torch.cuda.empty_cache()
 				self.worker_logger.debug(f"[Worker {self.worker_id}] Cleared GPU cache after multi-image batch processing")
 	
+	def _attach_view_embeddings(self, corrections: List[ObjectAnnotation]) -> None:
+		"""Compute per-view sentence embeddings and incoherence weights.
+
+		Populates ``embedding`` (backward-compatible single embedding),
+		``view_embeddings`` and ``view_incoherence`` for each object correction.
+		Also embeds ImageAnnotations (full-image descriptions) into ``embedding``.
+		"""
+		if self.sentence_embedding_handler is None:
+			return
+
+		texts = [c.semantic_label for c in corrections]
+		try:
+			embeddings = self.sentence_embedding_handler.extract_text_embeddings_with_format(
+				texts,
+				prefix="an object that looks like '",
+				postfix="'",
+				show_progress=False
+			)
+		except Exception as e:
+			self.worker_logger.error(f"[Worker {self.worker_id}] Failed to embed captions: {e}")
+			return
+
+		from daaam.uncertainty.metrics import incoherence_weights
+
+		for correction, embedding in zip(corrections, embeddings):
+			emb_list = embedding.tolist()
+			correction.embedding = emb_list
+			# only object annotations carry multi-view UQ metadata
+			if getattr(correction, "view_captions", None):
+				correction.view_embeddings = [emb_list]
+				lp = correction.view_logprobs[0] if correction.view_logprobs else None
+				if self.enable_uncertainty:
+					gamma = float(incoherence_weights(
+						np.array([lp]) if lp is not None else None,
+						self.uncertainty_alpha,
+						n_views=1,
+					)[0])
+				else:
+					gamma = 1.0
+				correction.view_incoherence = [gamma]
+
 	def run(self):
 		"""Override run to handle remaining records when stopping."""
 		if self.dam_agent is None:

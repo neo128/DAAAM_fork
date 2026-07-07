@@ -1,0 +1,50 @@
+# DAAAM pip requirements — PINNED for reproducible Docker builds.
+# Mirrors ../../requirements.txt but with commit-pinned git sources and the
+# exact torch/tensorrt/transformers versions verified on the build machine
+# (RTX 4090 / CUDA 12.8 / Python 3.12.3). For a full transitive snapshot see
+# pip-freeze.raw.txt in this directory.
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch==2.8.0+cu128
+torchvision==0.23.0+cu128
+torchaudio==2.8.0+cu128
+
+# --- git-source deps, PINNED to verified commits (see python-src.lock.yaml) ---
+boxmot @ git+https://github.com/nicogorlo/boxmot.git@1dfa11e6a33c8172d07b3877a5f27a82ff8fb4cf
+dam @ git+https://github.com/nicogorlo/describe-anything-batch.git@a5fce05605ba083d76f0dc17b6ab3f8c2f5af1f3
+perception_models @ git+https://github.com/nicogorlo/perception_models.git@f27a7e1638306b78cb25960e4b4e0ae557da52b7
+
+natsort
+networkx==3.1
+python-dotenv
+langchain
+langchain-openai
+langchain-anthropic
+langchain-google-genai
+langgraph
+matplotlib
+pydantic
+scikit-learn
+cvxpy
+scipy
+httpx[socks]
+pyyaml
+openai
+anthropic>=0.77.0
+numpy==1.26.4
+zmq
+ultralytics
+segment_anything
+# rclpy: provided by ROS 2 (not on PyPI). Available in the venv at runtime via
+# entrypoint sourcing /opt/ros/${ROS_DISTRO}/setup.bash + --system-site-packages.
+sam2
+open_clip_torch
+numba
+onnxscript
+tensorrt-cu12>=7.0.0,!=10.1.0
+onnxslim>=0.1.71
+onnxruntime-gpu==1.26.0
+tensorrt==11.0.0.114
+wheel
+rerun-sdk
+sentence_transformers==4.1.0
+transformers==4.55.4

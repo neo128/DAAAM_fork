@@ -1,0 +1,26 @@
+# DAAAM Python git-source dependencies — PINNED lockfile.
+#
+# These three packages are installed from git forks. requirements.txt references
+# them WITHOUT a commit pin (moving `main`/`master`), which breaks reproducibility.
+# The commits below were snapshotted from the known-good ~/ros2_ws/python_src
+# checkout (Python 3.12.3 venv) on the build machine.
+#
+# Install (editable, matching the reference setup) e.g.:
+#   git clone <url> <name> && git -C <name> checkout <commit>
+#   pip install -e <name>
+# or non-editable pinned:
+#   pip install "<pkg> @ git+<url>@<commit>"
+---
+packages:
+  boxmot:
+    url: https://github.com/nicogorlo/boxmot.git
+    commit: 1dfa11e6a33c8172d07b3877a5f27a82ff8fb4cf  # branch: master
+    version: 11.0.8
+  dam:  # describe-anything-batch
+    url: https://github.com/nicogorlo/describe-anything-batch.git
+    commit: a5fce05605ba083d76f0dc17b6ab3f8c2f5af1f3  # branch: main
+    version: 1.0.0
+  perception_models:
+    url: https://github.com/nicogorlo/perception_models.git
+    commit: f27a7e1638306b78cb25960e4b4e0ae557da52b7  # branch: main
+    version: 1.0.0

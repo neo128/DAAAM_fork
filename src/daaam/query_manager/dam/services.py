@@ -172,6 +172,140 @@ class DAMAgentPanoptic:
         )
         return descriptions[0] if descriptions else ""
 
+    def _find_generate_owner(self):
+        """Return the object whose ``generate`` DAM actually invokes.
+
+        For VILA/LLaVA models this is ``self.dam_model.model`` (LlavaLlamaModel),
+        which forwards generation kwargs to its inner ``.llm`` and returns the
+        result. Falls back to ``self.dam_model`` itself.
+        """
+        m = getattr(self.dam_model, "model", None)
+        if m is not None and hasattr(m, "generate"):
+            return m
+        if hasattr(self.dam_model, "generate"):
+            return self.dam_model
+        return None
+
+    def _find_transition_scorer(self, gen_owner):
+        """Find an object exposing ``compute_transition_scores``.
+
+        LlavaLlamaModel does not implement it, but its inner ``.llm``
+        (LlamaForCausalLM / GenerationMixin) does. Search the generate owner and
+        its common inner-LM attributes.
+        """
+        if gen_owner is None:
+            return None
+        candidates = [gen_owner]
+        for name in ("llm", "language_model", "model", "lm"):
+            sub = getattr(gen_owner, name, None)
+            if sub is not None:
+                candidates.append(sub)
+        for c in candidates:
+            if hasattr(c, "compute_transition_scores"):
+                return c
+        return None
+
+    def query_multi_image_multi_mask_with_logprobs(
+        self,
+        image_mask_pairs: List[Tuple[Image.Image, List[Image.Image]]],
+        query: str = "Describe what you see in this region.",
+        batch_size: Optional[int] = None,
+        auto_batch: bool = True,
+        temperature: float = 0.2,
+        top_p: float = 0.9,
+        num_beams: int = 1,
+        max_new_tokens: int = 512,
+    ) -> Tuple[List[List[str]], List[List[Optional[float]]]]:
+        """Like ``query_multi_image_multi_mask`` but also returns per-caption
+        mean per-token log-probabilities (UQ-DAAAM incoherence signal).
+
+        Mechanism: temporarily wraps the underlying HF model's ``generate`` to
+        request generation scores (``output_scores=True``) and computes the mean
+        log-probability of the selected tokens via ``compute_transition_scores``.
+        This is decode-path agnostic, so it works with DAM's custom multi-image
+        prompting. If scores cannot be captured (unsupported model, mismatched
+        counts, or any error), the corresponding log-probs are returned as None,
+        which downstream code treats as gamma = 1 (no incoherence weighting).
+
+        Returns:
+            (descriptions, logprobs) with matching List[List[...]] structure.
+        """
+        gen_owner = self._find_generate_owner()
+        scorer = self._find_transition_scorer(gen_owner)
+        captured: List[Optional[float]] = []
+        orig_generate = None
+
+        if gen_owner is not None and scorer is not None:
+            orig_generate = gen_owner.generate
+
+            def patched_generate(*args, **kwargs):
+                kwargs["output_scores"] = True
+                kwargs["return_dict_in_generate"] = True
+                out = orig_generate(*args, **kwargs)
+
+                sequences = getattr(out, "sequences", None)
+                if sequences is None:
+                    # generate did not honor return_dict_in_generate; pass through.
+                    captured.append(None)
+                    return out
+
+                # number of sequences produced by this (batched) generate call
+                n_rows = int(sequences.shape[0]) if hasattr(sequences, "shape") else 1
+                try:
+                    scores = getattr(out, "scores", None)
+                    if not scores:
+                        captured.extend([None] * n_rows)
+                    else:
+                        trans = scorer.compute_transition_scores(
+                            sequences, scores, normalize_logits=True
+                        )
+                        for row in trans:
+                            finite = row[torch.isfinite(row)]
+                            captured.append(float(finite.mean().item()) if finite.numel() > 0 else None)
+                except Exception as e:
+                    print(f"[DAM logprob] Failed to compute transition scores: {e}", flush=True)
+                    captured.extend([None] * n_rows)
+
+                # CRITICAL: return the sequences tensor so DAM's downstream
+                # tokenizer.batch_decode(output_ids) continues to work unchanged.
+                return sequences
+
+            gen_owner.generate = patched_generate
+
+        try:
+            descriptions = self.query_multi_image_multi_mask(
+                image_mask_pairs=image_mask_pairs,
+                query=query,
+                batch_size=batch_size,
+                auto_batch=auto_batch,
+                temperature=temperature,
+                top_p=top_p,
+                num_beams=num_beams,
+                max_new_tokens=max_new_tokens,
+            )
+        finally:
+            if gen_owner is not None and orig_generate is not None:
+                gen_owner.generate = orig_generate
+
+        # Build logprob structure mirroring descriptions.
+        total = sum(len(d) for d in descriptions)
+        logprobs: List[List[Optional[float]]] = [[None] * len(d) for d in descriptions]
+        hooked = gen_owner is not None and scorer is not None
+        if hooked and len(captured) == total and total > 0:
+            it = iter(captured)
+            for i, d in enumerate(descriptions):
+                for j in range(len(d)):
+                    logprobs[i][j] = next(it)
+        elif not hooked:
+            print("[DAM logprob] No compatible HF model found; falling back to gamma=1", flush=True)
+        else:
+            print(
+                f"[DAM logprob] Captured {len(captured)} scores for {total} captions; "
+                f"falling back to gamma=1",
+                flush=True,
+            )
+        return descriptions, logprobs
+
     def query_multi_image_multi_mask(
         self,
         image_mask_pairs: List[Tuple[Image.Image, List[Image.Image]]],

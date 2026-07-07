@@ -1,0 +1,74 @@
+# DAAAM docker-compose orchestration.
+#
+# Services:
+#   pipeline - full ROS2 + colcon workspace; run launch files / ros2 bag / run_pipeline.py
+#   api      - FastAPI interface layer (port 8000) for non-ROS2 systems
+#   viewer   - (optional) Rerun headless helper for exporting .rrd
+#
+# Prerequisites on the host:
+#   - NVIDIA GPU + driver
+#   - nvidia-container-toolkit installed and docker runtime configured
+#     (see docker/README.zh-CN.md §前置条件)
+#   - images built: daaam:base -> daaam:runtime -> daaam:api
+#
+# Data/models/output are bind-mounted (never baked into images).
+# Copy .env.example to .env and fill in API keys + host paths first.
+
+x-gpu: &gpu
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: all
+            capabilities: [gpu]
+
+x-common-env: &common-env
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+  GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+  OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+  DAAAM_MODEL_NAME: ${DAAAM_MODEL_NAME:-gpt-5-mini}
+  CODA_ROOT_DIR: /data/coda
+  DAAAM_OUTPUT_DIR: /data/output
+
+x-common-volumes: &common-volumes
+  - ${HOST_DATA_DIR:-./data}:/data/coda
+  - ${HOST_OUTPUT_DIR:-./output}:/data/output
+  # Bind host checkpoints so GPU-specific .engine files persist across runs.
+  - ${HOST_CHECKPOINTS_DIR:-../checkpoints}:/opt/ros2_ws/src/daaam/checkpoints
+
+services:
+  pipeline:
+    image: daaam:runtime
+    <<: *gpu
+    environment:
+      <<: *common-env
+      BUILD_TRT_ENGINES: ${BUILD_TRT_ENGINES:-0}
+      TF_QOS_OVERRIDES: /root/.tf_overrides.yaml
+      RMW_IMPLEMENTATION: rmw_cyclonedds_cpp
+    volumes: *common-volumes
+    # ROS2/DDS on the host network; share DDS domain with external ROS2 systems.
+    network_mode: host
+    ipc: host
+    stdin_open: true
+    tty: true
+    command: ["bash"]
+
+  api:
+    image: daaam:api
+    <<: *gpu
+    environment:
+      <<: *common-env
+    volumes: *common-volumes
+    ports:
+      - "${API_PORT:-8000}:8000"
+    restart: unless-stopped
+
+  # Optional: headless Rerun / visualizer helper. Uncomment and exec into it.
+  # viewer:
+  #   image: daaam:runtime
+  #   <<: *gpu
+  #   environment: { <<: *common-env }
+  #   volumes: *common-volumes
+  #   command: ["bash"]

@@ -1,0 +1,31 @@
+# Keep the Docker build context small and avoid baking non-portable / bulky data
+# into images. See docker/README.zh-CN.md.
+
+# Version control
+.git
+.gitignore
+
+# Bulky runtime artifacts (mounted at runtime, never baked in)
+output/
+null/
+log/
+build/
+data/
+
+# Python caches
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# GPU/TRT-version-specific engines + intermediate ONNX (regenerate at runtime).
+# Only the portable .pt weights are baked into the image.
+checkpoints/**/*.engine
+checkpoints/**/*.onnx
+
+# Local envs / editor
+.venv/
+.env
+docker/.env
+.agents/
+.codex/
