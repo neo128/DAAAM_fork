@@ -158,5 +158,55 @@ def test_fit_and_roundtrip_calibration(tmp_path):
 	assert not loaded.is_uncertain(calib.tau - 1.0)
 
 
+def _make_objects(n=10, d=8, seed=0):
+	rng = np.random.default_rng(seed)
+	objs = []
+	for j in range(n):
+		# some objects dispersed (high u), some coherent (low u)
+		if j % 2 == 0:
+			emb = rng.standard_normal((3, d))
+		else:
+			base = rng.standard_normal(d)
+			emb = np.tile(base, (3, 1)) + 1e-3 * rng.standard_normal((3, d))
+		views = [{"caption": f"c{j}_{k}", "embedding": (emb[k] / np.linalg.norm(emb[k])).tolist(),
+				  "logprob": -0.2, "quality": float(rng.uniform(0, 1)), "frame_id": 100 * j + k,
+				  "stage": "initial"} for k in range(3)]
+		cands = [{"frame_id": 100 * j + 50 + k, "quality": float(rng.uniform(0, 1)), "bbox": [0, 0, 10, 10]}
+				 for k in range(4)]
+		objs.append({"semantic_id": j, "views": views, "candidate_views": cands})
+	return objs
+
+
+def test_selection_modes_pick_comparable_counts():
+	from daaam.uncertainty.refiner import ActiveRefiner, RefinerConfig
+	objs = _make_objects(12, seed=3)
+	base = ActiveRefiner(RefinerConfig(alpha=0.0, percentile=40.0, selection_mode="uncertainty"))
+	u_map = base.compute_uncertainties(objs)
+	tau = base.resolve_tau(list(u_map.values()))
+	unc = base._select_objects(objs, u_map, tau)
+	rnd = ActiveRefiner(RefinerConfig(alpha=0.0, percentile=40.0, selection_mode="random", seed=1))._select_objects(objs, u_map, tau)
+	qual = ActiveRefiner(RefinerConfig(alpha=0.0, percentile=40.0, selection_mode="quality"))._select_objects(objs, u_map, tau)
+	# same budget (count) across strategies
+	assert len(unc) == len(rnd) == len(qual)
+	assert len(unc) > 0
+
+
+def test_uncertainty_baseline_refines_only_uncertain():
+	from daaam.uncertainty.refiner import ActiveRefiner, RefinerConfig, AcquiredView
+	objs = _make_objects(12, seed=5)
+
+	def qfn(sem_id, cand):
+		# redundant view aligned with object's first view (reduces u)
+		emb = objs[sem_id]["views"][0]["embedding"]
+		return AcquiredView(caption="x", embedding=emb, logprob=-0.05, frame_id=cand.frame_id, quality=cand.quality)
+
+	r = ActiveRefiner(RefinerConfig(alpha=0.0, budget_B=2, percentile=40.0, selection_mode="uncertainty"))
+	results, stats = r.refine(objs, qfn)
+	# only flagged (uncertain) objects should be refined
+	refined_ids = {res.semantic_id for res in results if res.n_added_views > 0}
+	assert refined_ids
+	assert stats["num_refined"] == len(refined_ids)
+
+
 if __name__ == "__main__":
 	raise SystemExit(pytest.main([__file__, "-v"]))

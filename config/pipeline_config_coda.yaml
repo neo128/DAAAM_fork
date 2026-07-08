@@ -93,6 +93,8 @@ uncertainty:
   fuse_online: true     # fuse multi-view captions during shutdown
   fusion_model: "qwen3.7-plus"  # must be available on the configured OpenAI-compatible gateway
   refinement_timeout: 300.0
+  online_acquire: true  # dispatch extra refinement views to grounding at shutdown (online closed loop)
+  online_acquire_max_objects: 200
 
 # Top-level configuration
 semantic_config_path: "config/labels_pseudo.yaml"

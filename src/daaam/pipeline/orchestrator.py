@@ -298,6 +298,13 @@ class PipelineOrchestrator:
 		"""
 		self.logger.info("[Shutdown] Stopping pipeline orchestrator...")
 
+		# STEP 0: UQ-DAAAM online active acquisition (workers still alive) — dispatch
+		# refinement views for uncertain objects and let grounding caption them.
+		try:
+			self._dispatch_online_refinement()
+		except Exception as e:
+			self.logger.error(f"[Shutdown Step 0] Online refinement dispatch failed: {e}")
+
 		# STEP 1: Save data FIRST — guarantee output even if later steps hang
 		self.logger.info("[Shutdown Step 1] Saving data...")
 		self.semantic_update_callback = None  # ROS context invalid during shutdown
@@ -347,6 +354,133 @@ class PipelineOrchestrator:
 				self.logger.error(f"Error disabling async processing: {e}")
 
 		self.logger.info("[Shutdown] Pipeline orchestrator stopped successfully")
+
+	def _dispatch_online_refinement(self) -> None:
+		"""UQ-DAAAM online active acquisition (paper Sec. 4.2).
+
+		Runs BEFORE grounding workers are stopped. Scores object uncertainty from
+		the accumulated initial views, flags objects with u > tau, and for each
+		flagged object dispatches its top-B feasible candidate views (ranked by the
+		DAAAM quality heuristic q_ij) back to the grounding worker as refinement
+		PromptRecords (stage="refinement"), using a synthetic bbox-mask track. The
+		worker captions them; SceneGraphService merges the new views and updates the
+		object's uncertainty online via the Schur-complement one-step update.
+
+		The pre-refinement uncertainty is captured in ``self._uq_u_pre`` so the
+		shutdown fusion step can report URR / mean Delta_u.
+		"""
+		uq = getattr(self.config, "uncertainty", None)
+		if uq is None or not getattr(uq, "enable", False) or not getattr(uq, "online_acquire", False):
+			return
+		if uq.budget_B <= 0:
+			return
+
+		try:
+			import numpy as _np
+			from daaam.uncertainty.refiner import ActiveRefiner, RefinerConfig
+			from daaam.tracking.models import Track
+
+			with self.scene_graph_service.correction_lock:
+				corrections = list(self.scene_graph_service.corrections.values())
+			with self._state_lock:
+				view_store = {k: v for k, v in self.object_view_store.items()}
+
+			# assemble objects (initial views) + compute uncertainty + threshold
+			objects = []
+			for corr in corrections:
+				if not getattr(corr, "view_captions", None):
+					continue
+				store_entry = view_store.get(corr.semantic_id, {})
+				objects.append({
+					"semantic_id": corr.semantic_id,
+					"views": [
+						{"embedding": (corr.view_embeddings or [None])[i] if corr.view_embeddings and i < len(corr.view_embeddings) else None,
+						 "logprob": (corr.view_logprobs or [None])[i] if corr.view_logprobs and i < len(corr.view_logprobs) else None,
+						 "frame_id": (corr.view_frame_ids or [-1])[i] if corr.view_frame_ids and i < len(corr.view_frame_ids) else -1}
+						for i in range(len(corr.view_captions or []))
+					],
+					"candidate_views": [
+						{"frame_id": int(fid), **meta}
+						for fid, meta in (store_entry.get("candidates", {}) or {}).items()
+					],
+				})
+			if not objects:
+				return
+
+			refiner = ActiveRefiner(RefinerConfig(
+				alpha=uq.alpha, lam=uq.lam, budget_B=uq.budget_B,
+				percentile=uq.percentile, threshold_tau=uq.threshold_tau,
+				calibration_path=getattr(uq, "calibration_path", None),
+			), logger=self.logger)
+			u_map = refiner.compute_uncertainties(objects)
+			self._uq_u_pre = dict(u_map)
+			tau = refiner.resolve_tau(list(u_map.values()))
+			# reuse this threshold for the shutdown stats so pre/post use one tau
+			self._uq_tau = tau
+			flagged = [o for o in objects if u_map.get(o["semantic_id"], float("-inf")) > tau]
+			flagged.sort(key=lambda o: u_map[o["semantic_id"]], reverse=True)
+			flagged = flagged[: uq.online_acquire_max_objects]
+			if not flagged:
+				self.logger.info(f"[UQ online] No objects above tau={tau:.3f}; skipping acquisition")
+				return
+
+			self.logger.info(f"[UQ online] Dispatching refinement for {len(flagged)} objects (tau={tau:.3f}, B={uq.budget_B})")
+
+			synth_id = 90_000_000
+			dispatched = 0
+			for obj in flagged:
+				sem_id = obj["semantic_id"]
+				used = {int(v["frame_id"]) for v in obj["views"]}
+				cands = [c for c in obj["candidate_views"] if int(c["frame_id"]) not in used and c.get("bbox")]
+				cands.sort(key=lambda c: float(c.get("quality", 0.0)), reverse=True)
+				for cand in cands[: uq.budget_B]:
+					fid = int(cand["frame_id"])
+					with self._state_lock:
+						frame_obj = self.frame_snapshots.get(fid)
+					if frame_obj is None or frame_obj.rgb_image is None:
+						continue
+					h, w = frame_obj.rgb_image.shape[:2]
+					x1, y1, x2, y2 = [int(v) for v in cand["bbox"][:4]]
+					x1, x2 = max(0, x1), min(w, x2)
+					y1, y2 = max(0, y1), min(h, y2)
+					if x2 <= x1 or y2 <= y1:
+						continue
+					mask = _np.zeros((h, w), dtype=bool)
+					mask[y1:y2, x1:x2] = True
+					synth_id += 1
+					track = Track.from_mask(synth_id, mask, _np.array([x1, y1, x2, y2]), depth_valid=True)
+					record = PromptRecord(
+						frame=frame_obj.rgb_image.copy(),
+						tracks=[track],
+						object_labels={synth_id: sem_id},
+						frame_id=fid,
+						timestamp=frame_obj.timestamp,
+						track_quality={synth_id: float(cand.get("quality", 0.0))},
+						stage="refinement",
+					)
+					try:
+						self.query_group_queue.put_nowait(record)
+						dispatched += 1
+					except queue.Full:
+						self.logger.warning("[UQ online] grounding queue full; stopping dispatch")
+						break
+
+			self.logger.info(f"[UQ online] Dispatched {dispatched} refinement views; waiting for grounding to consume")
+			# wait until the grounding worker has pulled the dispatched records
+			deadline = time.time() + min(uq.refinement_timeout, 120.0)
+			while time.time() < deadline:
+				try:
+					if self.query_group_queue.empty():
+						break
+				except Exception:
+					break
+				time.sleep(0.5)
+			# small grace for the worker's in-flight aggregation/final batch
+			time.sleep(2.0)
+		except Exception as e:
+			self.logger.error(f"[UQ online] Online acquisition failed: {e}")
+			import traceback
+			traceback.print_exc()
 
 	def _run_uncertainty_refinement(self) -> None:
 		"""UQ-DAAAM shutdown step: score uncertainty, (dry) refine, and fuse captions.
@@ -406,11 +540,43 @@ class PipelineOrchestrator:
 				self.logger.info("[UQ] No multi-view objects to refine")
 				return
 
+			# prefer the dispatch-time tau (if online acquisition ran) so pre/post
+			# statistics are computed against a single consistent threshold.
+			stats_tau = getattr(self, "_uq_tau", None)
 			refiner = ActiveRefiner(RefinerConfig(
 				alpha=uq.alpha, lam=uq.lam, budget_B=0,  # online: no new VLM queries here
-				percentile=uq.percentile, threshold_tau=uq.threshold_tau,
+				percentile=uq.percentile,
+				threshold_tau=stats_tau if stats_tau is not None else uq.threshold_tau,
+				calibration_path=getattr(uq, "calibration_path", None),
 			))
 			results, stats = refiner.refine(objects, view_query_fn=None)
+
+			# If online acquisition ran, refinement views are already merged into the
+			# corrections; recompute URR/Delta_u against the captured pre-refinement u.
+			u_pre_map = getattr(self, "_uq_u_pre", {}) or {}
+			if u_pre_map:
+				tau = stats["tau"]
+				deltas = []
+				flagged = 0
+				resolved = 0
+				refined = 0
+				for res in results:
+					u_pre = u_pre_map.get(res.semantic_id, res.u_pre)
+					res.u_pre = u_pre  # for reporting/writeback
+					if abs(u_pre - res.u_post) > 1e-9:
+						refined += 1
+					if u_pre > tau:
+						flagged += 1
+						deltas.append(res.u_post - u_pre)
+						if res.u_post <= tau:
+							resolved += 1
+				import numpy as _np
+				stats["num_flagged"] = flagged
+				stats["num_refined"] = refined
+				stats["mean_delta_u"] = float(_np.mean(deltas)) if deltas else 0.0
+				stats["mean_u_pre"] = float(_np.mean([u_pre_map.get(r.semantic_id, r.u_pre) for r in results])) if results else 0.0
+				stats["mean_u_post"] = float(_np.mean([r.u_post for r in results])) if results else 0.0
+				stats["uncertainty_reduction_rate"] = (resolved / flagged) if flagged else 0.0
 
 			# fuse multi-view captions + write uncertainty back into corrections
 			fuser = None
@@ -421,18 +587,25 @@ class PipelineOrchestrator:
 				except Exception as e:
 					self.logger.warning(f"[UQ] Fusion unavailable ({e}); storing uncertainty only")
 
+			# parallel multi-view caption fusion (I/O-bound LLM calls)
+			fused_by_id = {}
+			if fuser is not None:
+				fuse_items = [(res.captions, res.stages) for res in results if res.captions]
+				fuse_ids = [res.semantic_id for res in results if res.captions]
+				try:
+					fused_list = fuser.fuse_batch(fuse_items, max_parallel=8)
+					fused_by_id = {sid: fc.fused_caption for sid, fc in zip(fuse_ids, fused_list)}
+				except Exception as e:
+					self.logger.error(f"[UQ] Batch fusion failed: {e}")
+
 			for res in results:
 				corr = corr_by_id.get(res.semantic_id)
 				if corr is None:
 					continue
 				corr.uncertainty = res.u_post
-				corr.refined = res.refined
-				if fuser is not None and res.captions:
-					try:
-						fused = fuser.fuse(res.captions, res.stages)
-						corr.fused_caption = fused.fused_caption
-					except Exception as e:
-						self.logger.error(f"[UQ] Fusion failed for sem {res.semantic_id}: {e}")
+				corr.refined = res.refined or (u_pre_map.get(res.semantic_id, res.u_post) != res.u_post)
+				if res.semantic_id in fused_by_id:
+					corr.fused_caption = fused_by_id[res.semantic_id]
 
 			# persist stats
 			try:
@@ -441,6 +614,28 @@ class PipelineOrchestrator:
 					_yaml.safe_dump({k: (float(v) if isinstance(v, float) else v) for k, v in stats.items()}, f)
 			except Exception as e:
 				self.logger.error(f"[UQ] Failed to save uq_stats.yaml: {e}")
+
+			# persist per-object pre/post uncertainty for the URR/Delta_u report
+			try:
+				import json as _json
+				refined_out = {
+					"tau": stats.get("tau"),
+					"objects": [
+						{
+							"semantic_id": r.semantic_id,
+							"u_pre": u_pre_map.get(r.semantic_id, r.u_pre),
+							"u_post": r.u_post,
+							"refined": bool(corr_by_id.get(r.semantic_id) and getattr(corr_by_id[r.semantic_id], "refined", False)),
+							"n_views": len(r.captions),
+							"fused_caption": fused_by_id.get(r.semantic_id, ""),
+						}
+						for r in results
+					],
+				}
+				with open(self.output_dir / "object_views_refined.json", "w") as f:
+					_json.dump(refined_out, f)
+			except Exception as e:
+				self.logger.error(f"[UQ] Failed to save object_views_refined.json: {e}")
 
 			self.logger.info(f"[UQ] Refinement/fusion complete: {stats}")
 		except Exception as e:

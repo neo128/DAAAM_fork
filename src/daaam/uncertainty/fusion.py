@@ -9,8 +9,9 @@ a constrained LLM aggregation step:
   - the LLM may only use information present in at least one source caption.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from pydantic import BaseModel, Field
 
@@ -53,8 +54,11 @@ class CaptionFuser:
 
 	@property
 	def agent(self) -> Agent:
+		# Use plain text output + manual JSON parsing rather than
+		# with_structured_output, which is unreliable on some OpenAI-compatible
+		# gateways (e.g. DashScope may return a list or chat-message wrapper).
 		if self._agent is None:
-			self._agent = Agent(model_name=self.model_name, structure=FusedCaption)
+			self._agent = Agent(model_name=self.model_name)
 		return self._agent
 
 	def fuse(self, captions: List[str], stages: Optional[List[str]] = None) -> FusedCaption:
@@ -82,21 +86,76 @@ class CaptionFuser:
 			tag = "refinement" if str(stage).lower().startswith("refin") else "initial"
 			lines.append(f"[view {i + 1}, {tag}] {cap}")
 		user_block = "\n".join(lines)
-		prompt = f"{self.system_prompt}\n\nCaptions (in acquisition order):\n{user_block}"
+		prompt = (
+			f"{self.system_prompt}\n\nCaptions (in acquisition order):\n{user_block}\n\n"
+			"Respond with ONLY a single JSON object (no markdown, no prose) with keys "
+			"\"fused_caption\" (string), \"facts_used\" (list of strings), "
+			"\"facts_omitted\" (list of strings)."
+		)
 
+		fallback = FusedCaption(
+			fused_caption=captions[-1],
+			facts_used=[captions[-1]],
+			facts_omitted=captions[:-1],
+		)
 		try:
-			result = self.agent.query(prompt)
-			if isinstance(result, FusedCaption):
-				return result
-			# defensive: some providers may return dict-like
-			return FusedCaption(**result)  # type: ignore[arg-type]
+			raw = self.agent.query(prompt)
+			return self._parse_response(raw, fallback)
 		except Exception as e:
 			self.logger.error(f"Caption fusion failed ({e}); falling back to last caption")
+			return fallback
+
+	def _parse_response(self, raw, fallback: "FusedCaption") -> "FusedCaption":
+		"""Robustly parse an LLM response into a FusedCaption.
+
+		Handles plain JSON, markdown-fenced JSON, a JSON list (takes first dict),
+		or a chat-message-wrapped payload; falls back to ``fallback`` otherwise.
+		"""
+		from daaam.utils.language import parse_json
+
+		obj = raw
+		if isinstance(raw, str):
+			obj = parse_json(raw)
+		if isinstance(obj, list):
+			obj = next((x for x in obj if isinstance(x, dict) and "fused_caption" in x), None) \
+				or (obj[0] if obj and isinstance(obj[0], dict) else None)
+		if isinstance(obj, dict) and obj.get("fused_caption"):
 			return FusedCaption(
-				fused_caption=captions[-1],
-				facts_used=[captions[-1]],
-				facts_omitted=captions[:-1],
+				fused_caption=str(obj.get("fused_caption")),
+				facts_used=[str(x) for x in (obj.get("facts_used") or [])],
+				facts_omitted=[str(x) for x in (obj.get("facts_omitted") or [])],
 			)
+		# last resort: if we at least got some text, use it as the fused caption
+		if isinstance(raw, str) and raw.strip():
+			return FusedCaption(fused_caption=raw.strip()[:300], facts_used=[], facts_omitted=[])
+		return fallback
+
+	def fuse_batch(
+		self,
+		items: List[Tuple[List[str], Optional[List[str]]]],
+		max_parallel: int = 8,
+	) -> List[FusedCaption]:
+		"""Fuse many objects' caption sets concurrently (I/O-bound LLM calls).
+
+		Args:
+			items: list of (captions, stages) tuples, one per object.
+			max_parallel: max concurrent LLM requests.
+
+		Returns:
+			List of FusedCaption in the same order as ``items``.
+		"""
+		if not items:
+			return []
+		results: List[Optional[FusedCaption]] = [None] * len(items)
+
+		def _work(idx: int):
+			caps, stages = items[idx]
+			return idx, self.fuse(caps, stages)
+
+		with ThreadPoolExecutor(max_workers=max(1, max_parallel)) as ex:
+			for idx, res in ex.map(_work, range(len(items))):
+				results[idx] = res
+		return results  # type: ignore[return-value]
 
 
 _BUILTIN_PROMPT = (

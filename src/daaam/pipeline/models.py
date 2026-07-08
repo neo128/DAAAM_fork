@@ -38,6 +38,7 @@ class PromptRecord:
 	frame_id: int = -1  # Frame identifier, default -1 if unknown
 	timestamp: float = 0.0  # Observation timestamp in seconds
 	track_quality: Optional[Dict[int, float]] = None  # track_id -> DAAAM view-quality q_ij
+	stage: str = "initial"  # UQ-DAAAM acquisition stage: "initial" or "refinement"
 
 
 class MinimalCorrection(BaseModel):

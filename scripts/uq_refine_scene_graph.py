@@ -172,9 +172,16 @@ def _write_back_to_dsg(
 @click.option("--budget", type=int, default=2, help="Per-object refinement budget B")
 @click.option("--percentile", type=float, default=20.0, help="Top-percentile threshold for refinement")
 @click.option("--tau", type=float, default=None, help="Explicit uncertainty threshold (overrides percentile)")
+@click.option("--calibration-path", type=str, default=None, help="Path to a saved calibration.json (used when --tau is not set)")
+@click.option("--selection-mode", type=click.Choice(["uncertainty", "random", "quality"]), default="uncertainty",
+			  help="Object selection: uncertainty (UQ-DAAAM), random (DAAAM-RR), quality (DAAAM-QR)")
+@click.option("--view-selection", type=click.Choice(["quality", "random"]), default="quality",
+			  help="Refinement view selection: quality (q_ij proxy) or random")
+@click.option("--seed", type=int, default=0, help="Random seed for baseline selection")
 @click.option("--no-fusion", is_flag=True, default=False, help="Skip LLM caption fusion")
 def main(data_dir, frames_dir, enable_acquire, fusion_model, sentence_model,
-		 alpha, lam, budget, percentile, tau, no_fusion):
+		 alpha, lam, budget, percentile, tau, calibration_path,
+		 selection_mode, view_selection, seed, no_fusion):
 	data_dir = Path(data_dir)
 	views_path = data_dir / "object_views.json"
 	dsg_path = data_dir / "dsg.json"
@@ -192,26 +199,27 @@ def main(data_dir, frames_dir, enable_acquire, fusion_model, sentence_model,
 
 	refiner = ActiveRefiner(RefinerConfig(
 		alpha=alpha, lam=lam, budget_B=budget, percentile=percentile, threshold_tau=tau,
+		calibration_path=calibration_path,
+		selection_mode=selection_mode, view_selection=view_selection, seed=seed,
 	))
 	results, stats = refiner.refine(objects, view_query_fn)
 
-	# 3) fuse multi-view captions
+	# 3) fuse multi-view captions (parallel LLM calls)
 	fused_by_id: Dict[int, str] = {}
-	uncertainty_by_id: Dict[int, float] = {}
-	if not no_fusion:
+	uncertainty_by_id: Dict[int, float] = {res.semantic_id: res.u_post for res in results}
+	if no_fusion:
+		for res in results:
+			fused_by_id[res.semantic_id] = res.captions[-1] if res.captions else ""
+	else:
 		from daaam.uncertainty.fusion import CaptionFuser
 		fuser = CaptionFuser(model_name=fusion_model, root_dir=Path.cwd())
-	for res in results:
-		uncertainty_by_id[res.semantic_id] = res.u_post
-		if no_fusion:
-			fused_by_id[res.semantic_id] = res.captions[-1] if res.captions else ""
-		else:
-			try:
-				fused = fuser.fuse(res.captions, res.stages)
-				fused_by_id[res.semantic_id] = fused.fused_caption
-			except Exception as e:
-				logger.error(f"Fusion failed for sem {res.semantic_id}: {e}")
-				fused_by_id[res.semantic_id] = res.captions[-1] if res.captions else ""
+		fuse_items = [(res.captions, res.stages) for res in results]
+		try:
+			fused_list = fuser.fuse_batch(fuse_items, max_parallel=8)
+			fused_by_id = {res.semantic_id: fc.fused_caption for res, fc in zip(results, fused_list)}
+		except Exception as e:
+			logger.error(f"Batch fusion failed ({e}); falling back to last captions")
+			fused_by_id = {res.semantic_id: (res.captions[-1] if res.captions else "") for res in results}
 
 	# 4) recompute sentence embeddings from fused captions + write back to DSG
 	embedding_by_id: Dict[int, List[float]] = {}

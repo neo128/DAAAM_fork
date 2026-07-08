@@ -73,6 +73,14 @@ class RefinerConfig:
 	budget_B: int = 2
 	percentile: float = DEFAULT_PERCENTILE
 	threshold_tau: Optional[float] = None
+	calibration_path: Optional[str] = None
+	# Baselines (paper Sec. 5.1): which objects to refine and how to pick views.
+	#   selection_mode: "uncertainty" (UQ-DAAAM), "random" (DAAAM-RR),
+	#                   "quality" (DAAAM-QR, lowest view-quality objects)
+	#   view_selection: "quality" (q_ij proxy rule) or "random"
+	selection_mode: str = "uncertainty"
+	view_selection: str = "quality"
+	seed: int = 0
 
 
 class ActiveRefiner:
@@ -107,11 +115,58 @@ class ActiveRefiner:
 		return u_map
 
 	def resolve_tau(self, u_values: List[float]) -> float:
+		"""Resolve the refinement threshold tau.
+
+		Precedence: explicit threshold_tau > calibration file > percentile over
+		the current in-memory uncertainty distribution.
+		"""
 		if self.config.threshold_tau is not None:
 			return float(self.config.threshold_tau)
+		cpath = self.config.calibration_path
+		if cpath:
+			from pathlib import Path as _Path
+			if _Path(cpath).exists():
+				from daaam.uncertainty.calibration import UncertaintyCalibration
+				calib = UncertaintyCalibration.load(cpath)
+				self.logger.info(f"[UQ refine] Using calibrated tau={calib.tau:.4f} from {cpath}")
+				return float(calib.tau)
+			self.logger.warning(f"[UQ refine] calibration_path {cpath} not found; falling back to percentile")
 		if not u_values:
 			return float("inf")
 		return compute_threshold(np.asarray(u_values), self.config.percentile)
+
+	def _select_objects(self, objects: List[dict], u_pre_map: Dict[int, float], tau: float) -> set:
+		"""Choose which objects to refine per the configured selection_mode.
+
+		- uncertainty: objects with u_pre > tau (UQ-DAAAM).
+		- random: a random subset (DAAAM-RR).
+		- quality: the lowest mean-view-quality objects (DAAAM-QR).
+		Random/quality select the same count as uncertainty flags, for a
+		comparable additional-query budget.
+		"""
+		eligible = [int(o["semantic_id"]) for o in objects if int(o["semantic_id"]) in u_pre_map]
+		uncertain = {sid for sid in eligible if u_pre_map[sid] > tau}
+		mode = self.config.selection_mode
+		if mode == "uncertainty":
+			return uncertain
+		k = len(uncertain)
+		if k == 0:
+			return set()
+		if mode == "random":
+			import random as _random
+			rng = _random.Random(self.config.seed)
+			return set(rng.sample(eligible, min(k, len(eligible))))
+		if mode == "quality":
+			def _mean_quality(o):
+				qs = [float(v.get("quality", 0.0)) for v in o.get("views", [])]
+				return float(np.mean(qs)) if qs else 0.0
+			ranked = sorted(
+				[o for o in objects if int(o["semantic_id"]) in u_pre_map],
+				key=_mean_quality,
+			)
+			return {int(o["semantic_id"]) for o in ranked[:k]}
+		self.logger.warning(f"Unknown selection_mode '{mode}'; defaulting to uncertainty")
+		return uncertain
 
 	def refine(
 		self,
@@ -135,8 +190,14 @@ class ActiveRefiner:
 		tau = self.resolve_tau(list(u_pre_map.values()))
 		self.logger.info(
 			f"[UQ refine] {len(u_pre_map)} objects with UQ; tau={tau:.4f} "
-			f"(percentile={self.config.percentile}, explicit={self.config.threshold_tau is not None})"
+			f"(mode={self.config.selection_mode}, view={self.config.view_selection}, "
+			f"percentile={self.config.percentile}, explicit={self.config.threshold_tau is not None})"
 		)
+
+		# object-selection set for the configured mode (baselines DAAAM-RR/QR).
+		# The number of objects selected matches the uncertainty flag count so the
+		# additional-query budget is comparable across strategies.
+		flagged_ids = self._select_objects(objects, u_pre_map, tau)
 
 		results: List[ObjectRefinementResult] = []
 		n_flagged = 0
@@ -159,24 +220,31 @@ class ActiveRefiner:
 			logprobs = [v.get("logprob") for v in init_views]
 			embeddings = [v.get("embedding") for v in init_views]
 
-			uncertain = u_pre > tau
+			uncertain = sem_id in flagged_ids
 			n_added = 0
 			if uncertain:
 				n_flagged += 1
 
 			if uncertain and view_query_fn is not None and self.config.budget_B > 0:
-				# candidate views not already used, ranked by q_ij (proxy rule)
+				# candidate views not already used
 				used_frames = set(frame_ids)
 				candidates = [
 					CandidateView(int(c["frame_id"]), float(c.get("quality", 0.0)), list(c.get("bbox", [])))
 					for c in obj.get("candidate_views", [])
 					if int(c["frame_id"]) not in used_frames
 				]
-				candidates.sort(key=lambda c: c.quality, reverse=True)
+				if self.config.view_selection == "random":
+					import random as _random
+					_random.Random(self.config.seed + sem_id).shuffle(candidates)
+				else:
+					candidates.sort(key=lambda c: c.quality, reverse=True)  # q_ij proxy rule
 
+				# Early-stop once resolved only applies to uncertainty-driven refinement;
+				# RR/QR baselines spend the full budget regardless of the threshold.
+				stop_on_resolved = self.config.selection_mode == "uncertainty"
 				budget = self.config.budget_B
 				for cand in candidates:
-					if budget <= 0 or ru.uncertainty <= tau:
+					if budget <= 0 or (stop_on_resolved and ru.uncertainty <= tau):
 						break
 					acq = view_query_fn(sem_id, cand)
 					if acq is None or acq.embedding is None:

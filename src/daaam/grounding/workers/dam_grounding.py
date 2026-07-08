@@ -445,6 +445,7 @@ class DAMGroundingWorkerMultiImage(DAMGroundingWorkerBase):
 			all_timestamps_by_record = []  # Store timestamps for each record
 			all_frame_ids_by_record = []  # Store global frame IDs for each record
 			all_quality_by_record = []  # Store per-semantic q_ij for each record
+			all_stages_by_record = []  # Store acquisition stage for each record
 			base_filenames = []
 
 			for record in self.aggregated_records:
@@ -460,6 +461,7 @@ class DAMGroundingWorkerMultiImage(DAMGroundingWorkerBase):
 					for tid, q in record_track_quality.items()
 					if tid in object_labels
 				}
+				record_stage = getattr(record, "stage", "initial")
 
 				pil_frame = PILImage.fromarray(prompt_frame)
 				
@@ -497,6 +499,7 @@ class DAMGroundingWorkerMultiImage(DAMGroundingWorkerBase):
 					all_timestamps_by_record.append(record_timestamp)
 					all_frame_ids_by_record.append(record_frame_id)
 					all_quality_by_record.append(record_semantic_quality)
+					all_stages_by_record.append(record_stage)
 
 					# Save grounding image if enabled
 					base_filename = self._save_grounding_image(prompt_frame, masks, semantic_ids, timestamp=record_timestamp)
@@ -547,6 +550,7 @@ class DAMGroundingWorkerMultiImage(DAMGroundingWorkerBase):
 					record_timestamp = all_timestamps_by_record[img_idx] if img_idx < len(all_timestamps_by_record) else None
 					record_frame_id = all_frame_ids_by_record[img_idx] if img_idx < len(all_frame_ids_by_record) else -1
 					record_quality = all_quality_by_record[img_idx] if img_idx < len(all_quality_by_record) else {}
+					record_stage = all_stages_by_record[img_idx] if img_idx < len(all_stages_by_record) else "initial"
 					record_logprobs = logprobs_by_image[img_idx] if logprobs_by_image is not None and img_idx < len(logprobs_by_image) else None
 
 					# Save annotations if enabled
@@ -573,7 +577,7 @@ class DAMGroundingWorkerMultiImage(DAMGroundingWorkerBase):
 							correction.view_frame_ids = [int(record_frame_id)]
 							correction.view_quality = [float(record_quality.get(correction.semantic_id, 0.0))]
 							correction.view_logprobs = [lp]
-							correction.view_stages = ["initial"]
+							correction.view_stages = [record_stage]
 
 					corrections.extend(record_corrections)
 

@@ -95,6 +95,8 @@ class UncertaintyConfig:
 	fuse_online: bool = True  # fuse multi-view captions during shutdown
 	fusion_model: str = "qwen3.7-plus"  # LLM for caption fusion (must exist on the configured gateway)
 	refinement_timeout: float = 300.0  # seconds budget for online refinement
+	online_acquire: bool = False  # dispatch extra refinement views to grounding at shutdown
+	online_acquire_max_objects: int = 200  # cap on flagged objects refined online (memory/latency)
 
 
 @dataclass
